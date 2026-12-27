@@ -222,59 +222,7 @@ spec:
   ports:
     - port: 3000
       targetPort: 3000
-${ingressSection}---
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: web-dev
-  namespace: ${config.namespace}
-  labels:
-    app: web-dev
-spec:
-  replicas: 1
-  selector:
-    matchLabels:
-      app: web-dev
-  template:
-    metadata:
-      labels:
-        app: web-dev
-    spec:
-      imagePullSecrets:
-        - name: ghcr-secret
-      containers:
-        - name: dev-server
-          image: oven/bun:1.2-alpine
-          command: ["sh", "-c", "sleep 3600"]
-          ports:
-            - containerPort: 5173
-          resources:
-            requests:
-              cpu: 100m
-              memory: 256Mi
-            limits:
-              cpu: 500m
-              memory: 512Mi
-          volumeMounts:
-            - name: data
-              mountPath: /data
-      volumes:
-        - name: data
-          persistentVolumeClaim:
-            claimName: tenant-storage
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: web-dev
-  namespace: ${config.namespace}
-spec:
-  selector:
-    app: web-dev
-  ports:
-    - port: 5173
-      targetPort: 5173
-`;
+${ingressSection}`;
 }
 
 /**

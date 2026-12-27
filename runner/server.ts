@@ -1327,9 +1327,12 @@ function findTenantProductionEntrypoint(
 
 async function getOrLaunchTenantProdServer(slug: string): Promise<number> {
   const existing = tenantProdServers.get(slug);
-  if (existing && !existing.proc.killed) {
+  if (existing && existing.proc.exitCode === null && !existing.proc.killed) {
     existing.lastActive = Date.now();
     return existing.port;
+  }
+  if (existing) {
+    tenantProdServers.delete(slug);
   }
 
   const codeDir = await ensureTenantCodebase(slug);
@@ -1467,6 +1470,11 @@ async function getOrLaunchTenantProdServer(slug: string): Promise<number> {
     lastActive: Date.now(),
   };
   tenantProdServers.set(slug, instance);
+  proc.exited.then(() => {
+    if (tenantProdServers.get(slug) === instance) {
+      tenantProdServers.delete(slug);
+    }
+  });
 
   for (let attempt = 0; attempt < 30; attempt++) {
     try {
@@ -1921,23 +1929,32 @@ const server = Bun.serve({
       }
 
       try {
-        const prodPort = await getOrLaunchTenantProdServer(tenantSlug);
-        const targetUrl = `http://127.0.0.1:${prodPort}${subPath}`;
-
-        const reqHeaders = new Headers(req.headers);
-        reqHeaders.set("host", `127.0.0.1:${prodPort}`);
-        reqHeaders.set("accept-encoding", "identity");
-
         const bodyData =
           req.method !== "GET" && req.method !== "HEAD"
             ? await req.blob()
             : undefined;
 
-        const proxyRes = await fetch(targetUrl, {
-          method: req.method,
-          headers: reqHeaders,
-          body: bodyData,
-        });
+        const doProxyFetch = async (prodPort: number) => {
+          const targetUrl = `http://127.0.0.1:${prodPort}${subPath}`;
+          const reqHeaders = new Headers(req.headers);
+          reqHeaders.set("host", `127.0.0.1:${prodPort}`);
+          reqHeaders.set("accept-encoding", "identity");
+          return await fetch(targetUrl, {
+            method: req.method,
+            headers: reqHeaders,
+            body: bodyData,
+          });
+        };
+
+        let prodPort = await getOrLaunchTenantProdServer(tenantSlug);
+        let proxyRes: Response;
+        try {
+          proxyRes = await doProxyFetch(prodPort);
+        } catch {
+          stopTenantProdServer(tenantSlug);
+          prodPort = await getOrLaunchTenantProdServer(tenantSlug);
+          proxyRes = await doProxyFetch(prodPort);
+        }
 
         const resHeaders = new Headers(proxyRes.headers);
         resHeaders.set("Access-Control-Allow-Origin", "*");
@@ -2956,11 +2973,8 @@ const server = Bun.serve({
 
         // If a production server is currently running, restart it to load the new build
         const existingProd = tenantProdServers.get(tenantSlug);
-        if (existingProd && !existingProd.proc.killed) {
-          try {
-            existingProd.proc.kill();
-          } catch {}
-          tenantProdServers.delete(tenantSlug);
+        if (existingProd) {
+          stopTenantProdServer(tenantSlug);
           await getOrLaunchTenantProdServer(tenantSlug);
         }
 
