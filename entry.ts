@@ -1,3 +1,5 @@
+import { existsSync } from "fs";
+import { Database } from "bun:sqlite";
 import { build_options, env, handler_default } from "./build/handler.js";
 import "./build/mime.conf.js";
 
@@ -5,6 +7,162 @@ const { serve } = globalThis.Bun;
 const hostname = env("HOST", "0.0.0.0");
 const port = parseInt(env("PORT", 3000));
 const { httpserver, websocket } = handler_default(build_options.assets ?? true);
+
+const DB_PATH = process.env.DB_PATH || "/data/visitors.sqlite";
+let tenantLastActive = Date.now();
+let knownTenantsCache: Set<string> = new Set();
+let knownTenantsLoadedAt = 0;
+
+/**
+ * Checks whether a subdomain slug belongs to a real Ether Studio tenant in SQLite.
+ * Only used for wildcard *.ether.paris routing inside ether-website; cluster-level
+ * non-tenant subdomains with their own Ingress rules never hit this code path.
+ */
+function isKnownTenantSlug(slug: string): boolean {
+  const normalized = slug.trim().toLowerCase();
+  if (!normalized) return false;
+
+  const now = Date.now();
+  if (knownTenantsCache.has(normalized) && now - knownTenantsLoadedAt < 5000) {
+    return true;
+  }
+
+  // Refresh from SQLite if cache expired OR slug missed (so brand new tenants resolve immediately)
+  if (now - knownTenantsLoadedAt >= 5000 || !knownTenantsCache.has(normalized)) {
+    if (!existsSync(DB_PATH)) {
+      return false;
+    }
+    try {
+      const db = new Database(DB_PATH, { readonly: true });
+      try {
+        const rows = db
+          .query("SELECT slug FROM tenants WHERE slug IS NOT NULL")
+          .all() as { slug: string }[];
+        knownTenantsCache = new Set(
+          rows.map((r) => String(r.slug).trim().toLowerCase()),
+        );
+        knownTenantsLoadedAt = now;
+      } finally {
+        db.close();
+      }
+    } catch (err: any) {
+      console.warn("[Entry] Failed to query known tenants:", err?.message);
+    }
+  }
+
+  return knownTenantsCache.has(normalized);
+}
+
+function buildWakeupResponse(isPreview: boolean): Response {
+  const title = isPreview
+    ? "Mise à jour en cours..."
+    : "Démarrage du site en cours...";
+  const heading = isPreview
+    ? "Mise à jour en cours"
+    : "Démarrage du site en cours";
+  const subtitle = isPreview
+    ? "Application des modifications et reconnexion automatique..."
+    : "Le site sort de veille et sera prêt dans quelques secondes...";
+  const retryMs = isPreview ? 1000 : 2000;
+  const retrySec = isPreview ? 1 : 2;
+
+  const html = `<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="refresh" content="${retrySec}">
+  <title>${title}</title>
+  <style>
+    :root {
+      --bg: #0b0a10;
+      --card-bg: rgba(22, 21, 32, 0.85);
+      --border: rgba(255, 255, 255, 0.08);
+      --text: #f3f4f6;
+      --subtext: #9ca3af;
+      --accent: #8b5cf6;
+    }
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #f9fafb;
+        --card-bg: rgba(255, 255, 255, 0.9);
+        --border: rgba(0, 0, 0, 0.08);
+        --text: #111827;
+        --subtext: #6b7280;
+        --accent: #6d28d9;
+      }
+    }
+    body {
+      margin: 0;
+      padding: 16px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      height: 100vh;
+      box-sizing: border-box;
+    }
+    .card {
+      text-align: center;
+      padding: 24px 28px;
+      background: var(--card-bg);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      box-shadow: 0 4px 24px rgba(0,0,0,0.12);
+      backdrop-filter: blur(12px);
+      max-width: 340px;
+      width: 100%;
+    }
+    .spinner {
+      width: 22px;
+      height: 22px;
+      margin: 0 auto 14px auto;
+      border: 2.5px solid rgba(139, 92, 246, 0.2);
+      border-top-color: var(--accent);
+      border-radius: 50%;
+      animation: spin 0.8s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+    }
+    h3 {
+      margin: 0 0 6px 0;
+      font-size: 14px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+    }
+    p {
+      margin: 0;
+      font-size: 12px;
+      color: var(--subtext);
+      line-height: 1.4;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="spinner"></div>
+    <h3>${heading}</h3>
+    <p>${subtitle}</p>
+  </div>
+  <script>
+    setTimeout(function() {
+      try { window.location.reload(); } catch(e) {}
+    }, ${retryMs});
+  </script>
+</body>
+</html>`;
+
+  return new Response(html, {
+    status: 200,
+    headers: {
+      "content-type": "text/html; charset=utf-8",
+      "cache-control": "no-store, no-cache, must-revalidate, max-age=0",
+      pragma: "no-cache",
+      "x-ether-status": "waking",
+    },
+  });
+}
 
 const RESERVED_SLUGS = new Set([
   "api",
@@ -127,109 +285,23 @@ async function proxyToRunner(
     });
   }
 
-  // If isPreview and dev server is compiling/restarting, serve a friendly auto-refreshing 200 page
-  // (NEVER return 502/null to an iframe preview or Chrome will permanently replace it with 'refused to connect')
-  if (
-    isPreview &&
-    (req.headers.get("accept")?.includes("text/html") || url.pathname === "/")
-  ) {
-    const retryHtml = `<!DOCTYPE html>
-<html lang="fr">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta http-equiv="refresh" content="1">
-  <title>Mise à jour en cours...</title>
-  <style>
-    :root {
-      --bg: #0b0a10;
-      --card-bg: rgba(22, 21, 32, 0.85);
-      --border: rgba(255, 255, 255, 0.08);
-      --text: #f3f4f6;
-      --subtext: #9ca3af;
-      --accent: #8b5cf6;
-    }
-    @media (prefers-color-scheme: light) {
-      :root {
-        --bg: #f9fafb;
-        --card-bg: rgba(255, 255, 255, 0.9);
-        --border: rgba(0, 0, 0, 0.08);
-        --text: #111827;
-        --subtext: #6b7280;
-        --accent: #6d28d9;
-      }
-    }
-    body {
-      margin: 0;
-      padding: 16px;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      background: var(--bg);
-      color: var(--text);
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      height: 100vh;
-      box-sizing: border-box;
-    }
-    .card {
-      text-align: center;
-      padding: 24px 28px;
-      background: var(--card-bg);
-      border: 1px solid var(--border);
-      border-radius: 14px;
-      box-shadow: 0 4px 24px rgba(0,0,0,0.12);
-      backdrop-filter: blur(12px);
-      max-width: 320px;
-      width: 100%;
-    }
-    .spinner {
-      width: 22px;
-      height: 22px;
-      margin: 0 auto 14px auto;
-      border: 2.5px solid rgba(139, 92, 246, 0.2);
-      border-top-color: var(--accent);
-      border-radius: 50%;
-      animation: spin 0.8s cubic-bezier(0.4, 0, 0.2, 1) infinite;
-    }
-    h3 {
-      margin: 0 0 6px 0;
-      font-size: 14px;
-      font-weight: 600;
-      letter-spacing: -0.01em;
-    }
-    p {
-      margin: 0;
-      font-size: 12px;
-      color: var(--subtext);
-      line-height: 1.4;
-    }
-    @keyframes spin { to { transform: rotate(360deg); } }
-  </style>
-</head>
-<body>
-  <div class="card">
-    <div class="spinner"></div>
-    <h3>Mise à jour en cours</h3>
-    <p>Application des modifications et reconnexion automatique...</p>
-  </div>
-  <script>
-    setTimeout(function() {
-      try { window.location.reload(); } catch(e) {}
-    }, 1000);
-  </script>
-</body>
-</html>`;
-    return new Response(retryHtml, {
-      status: 200,
-      headers: {
-        "content-type": "text/html; charset=utf-8",
-        "cache-control": "no-store, no-cache, must-revalidate, max-age=0",
-        pragma: "no-cache",
-      },
-    });
+  // If server is compiling, installing dependencies, or waking from sleep, serve a friendly
+  // auto-refreshing wait screen for HTML requests instead of falling through to a starter page.
+  const wantsHtml =
+    req.method === "GET" &&
+    (req.headers.get("accept")?.includes("text/html") || url.pathname === "/");
+  if (wantsHtml) {
+    return buildWakeupResponse(isPreview);
   }
 
-  return null;
+  return new Response("Site en cours de démarrage, veuillez réessayer.", {
+    status: 503,
+    headers: {
+      "content-type": "text/plain; charset=utf-8",
+      "retry-after": "2",
+      "cache-control": "no-store",
+    },
+  });
 }
 
 function isScannerProbe(pathname: string): boolean {
@@ -413,6 +485,14 @@ const serverOptions: any = {
     // 1. If running in a tenant namespace with TENANT_SLUG defined (e.g. web-prod)
     const envSlug = process.env.TENANT_SLUG;
     if (envSlug) {
+      if (url.pathname === "/api/_health") {
+        return Response.json({
+          ok: true,
+          slug: envSlug,
+          lastActive: tenantLastActive,
+        });
+      }
+      tenantLastActive = Date.now();
       try {
         const proxied = await proxyToRunner(envSlug, req, rawHost, false);
         if (proxied) return proxied;
@@ -422,12 +502,16 @@ const serverOptions: any = {
           err.message,
         );
       }
+      return buildWakeupResponse(false);
     }
 
     // 2. Check if host is a preview subdomain (e.g. preview-tester.ether.paris)
     if (host.startsWith("preview-") && host.endsWith(".ether.paris")) {
       const candidate = host.slice(8).replace(".ether.paris", "");
       if (candidate.length > 0 && !RESERVED_SLUGS.has(candidate)) {
+        if (!isKnownTenantSlug(candidate)) {
+          return new Response("Not Found", { status: 404 });
+        }
         if (req.headers.get("upgrade")?.toLowerCase() === "websocket") {
           const protocol =
             req.headers.get("sec-websocket-protocol") || "vite-hmr";
@@ -460,6 +544,9 @@ const serverOptions: any = {
     ) {
       const candidate = host.replace(".ether.paris", "");
       if (candidate.length > 0 && !RESERVED_SLUGS.has(candidate)) {
+        if (!isKnownTenantSlug(candidate)) {
+          return new Response("Not Found", { status: 404 });
+        }
         try {
           const proxied = await handleTenantProdRequest(
             candidate,

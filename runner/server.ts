@@ -511,8 +511,15 @@ function resolveInitialProfile(requestedProfile?: string): string {
   const primaryOrHealthy = getNextHealthyProfile(DATA_DIR, "primary");
   if (primaryOrHealthy) return primaryOrHealthy;
 
-  // 3. Fall back to sorted list of profiles (with primary first)
+  // 3. Fall back only to non-ineligible profiles if all checks are inconclusive
   const profiles = listStoredProfiles(DATA_DIR);
+  const nonIneligible = profiles.find(
+    (p) =>
+      p.hasToken &&
+      p.quotaStatus !== "ineligible" &&
+      p.quotaStatus !== "error",
+  );
+  if (nonIneligible) return nonIneligible.name;
   if (profiles.length > 0) return profiles[0].name;
 
   return "primary";
@@ -1753,6 +1760,14 @@ const server = Bun.serve({
       try {
         const gitRepoUrl = req.headers.get("x-git-repo-url") || undefined;
         const gitToken = req.headers.get("x-git-token") || undefined;
+        const devCodeDir = join(DATA_DIR, "tenants", tenantSlug, "code");
+        if (!existsSync(devCodeDir) && !gitRepoUrl) {
+          return new Response("Tenant not found", {
+            status: 404,
+            headers: corsHeaders,
+          });
+        }
+        touchTenantLastAccessed(tenantSlug);
         const devPort = await getOrLaunchTenantDevServer(
           tenantSlug,
           gitRepoUrl,
@@ -1823,6 +1838,13 @@ const server = Bun.serve({
       const tenantSlug = bundleMatch[1];
       const codeDir = join(DATA_DIR, "tenants", tenantSlug, "code");
       if (!existsSync(codeDir)) {
+        return new Response("Tenant not found", {
+          status: 404,
+          headers: corsHeaders,
+        });
+      }
+      touchTenantLastAccessed(tenantSlug);
+      if (!existsSync(codeDir)) {
         return new Response("Tenant codebase not found", {
           status: 404,
           headers: corsHeaders,
@@ -1883,6 +1905,13 @@ const server = Bun.serve({
     if (snapshotMatch) {
       const tenantSlug = snapshotMatch[1];
       const codeDir = join(DATA_DIR, "tenants", tenantSlug, "code");
+      if (!existsSync(codeDir)) {
+        return new Response("Tenant not found", {
+          status: 404,
+          headers: corsHeaders,
+        });
+      }
+      touchTenantLastAccessed(tenantSlug);
       const snapshotPath = join(codeDir, ".output", "public", "index.html");
 
       if (req.method === "POST") {
@@ -1945,6 +1974,13 @@ const server = Bun.serve({
       }
 
       const codeDir = join(DATA_DIR, "tenants", tenantSlug, "code");
+      if (!existsSync(codeDir)) {
+        return new Response("Tenant not found", {
+          status: 404,
+          headers: corsHeaders,
+        });
+      }
+      touchTenantLastAccessed(tenantSlug);
 
       // Fast path: Direct static client assets serving from disk
       if (cleanSubPath !== "/" && !cleanSubPath.endsWith("/")) {
@@ -2471,6 +2507,13 @@ const server = Bun.serve({
     if (gitPushMatch && req.method === "POST") {
       const tenantSlug = gitPushMatch[1];
       const codeDir = join(DATA_DIR, "tenants", tenantSlug, "code");
+      if (!existsSync(codeDir)) {
+        return new Response("Tenant not found", {
+          status: 404,
+          headers: corsHeaders,
+        });
+      }
+      touchTenantLastAccessed(tenantSlug);
       const tenantUser = ensureTenantSystemUser(tenantSlug);
       const isRoot = isLinuxRoot();
 
@@ -2542,6 +2585,13 @@ const server = Bun.serve({
     if (gitRevertMatch && req.method === "POST") {
       const tenantSlug = gitRevertMatch[1];
       const codeDir = join(DATA_DIR, "tenants", tenantSlug, "code");
+      if (!existsSync(codeDir)) {
+        return new Response("Tenant not found", {
+          status: 404,
+          headers: corsHeaders,
+        });
+      }
+      touchTenantLastAccessed(tenantSlug);
 
       if (!existsSync(codeDir) || !existsSync(join(codeDir, ".git"))) {
         return Response.json(
@@ -2708,6 +2758,13 @@ const server = Bun.serve({
 
       try {
         const codeDir = join(DATA_DIR, "tenants", tenantSlug, "code");
+      if (!existsSync(codeDir)) {
+        return new Response("Tenant not found", {
+          status: 404,
+          headers: corsHeaders,
+        });
+      }
+      touchTenantLastAccessed(tenantSlug);
         if (!existsSync(codeDir) || !existsSync(join(codeDir, ".git"))) {
           return Response.json(
             { success: false, error: "Dépôt Git non initialisé pour ce site" },
@@ -3779,6 +3836,7 @@ const server = Bun.serve({
                           `[Runner] Account eligibility failure on profile [${activeProfile}]. Marking ineligible and auto-failing over...`,
                         );
                         markProfileUnhealthy(
+                          DATA_DIR,
                           activeProfile,
                           "ineligible",
                           "Compte non éligible à Antigravity / Google AI.",
@@ -4046,6 +4104,7 @@ const server = Bun.serve({
                     `[Runner] Account eligibility failure on profile [${activeProfile}]. Marking ineligible and auto-failing over...`,
                   );
                   markProfileUnhealthy(
+                    DATA_DIR,
                     activeProfile,
                     "ineligible",
                     "Compte non éligible à Antigravity / Google AI.",
@@ -4236,9 +4295,30 @@ const server = Bun.serve({
   },
 });
 
+const tenantLastTouchMemo = new Map<string, number>();
+
 /**
- * Automatically prunes node_modules for tenants that have been inactive for > 14 days.
- * Source code, git history, and SQLite data remain completely safe.
+ * Records recent traffic/Studio activity on a tenant (throttled to once per 5 min)
+ * so pruneInactiveTenants() only prunes genuinely unvisited + unedited tenants.
+ */
+function touchTenantLastAccessed(slug: string) {
+  const now = Date.now();
+  const prev = tenantLastTouchMemo.get(slug) || 0;
+  if (now - prev < 5 * 60 * 1000) return;
+  tenantLastTouchMemo.set(slug, now);
+  try {
+    const tenantDir = join(DATA_DIR, "tenants", slug);
+    if (existsSync(tenantDir)) {
+      writeFileSync(join(tenantDir, ".last_accessed"), String(now));
+    }
+  } catch {}
+}
+
+/**
+ * Automatically prunes node_modules for tenants that have had NO traffic and NO edits for > 14 days.
+ * Source code, git history, build artifacts, and SQLite data remain completely safe.
+ * On the next visitor request, getOrLaunchTenantProdServer() automatically reinstalls node_modules
+ * while entry.ts shows a friendly wake-up screen.
  */
 function pruneInactiveTenants() {
   const tenantsDir = join(DATA_DIR, "tenants");
@@ -4246,16 +4326,26 @@ function pruneInactiveTenants() {
   const now = Date.now();
   const maxInactiveMs = 14 * 24 * 60 * 60 * 1000;
   for (const slug of readdirSync(tenantsDir)) {
-    if (tenantDevServers.has(slug) || tenantProdServers.has(slug)) continue;
-    const codeDir = join(tenantsDir, slug, "code");
+    if (
+      tenantDevServers.has(slug) ||
+      tenantProdServers.has(slug) ||
+      tenantProdLaunchLocks.has(slug)
+    ) {
+      continue;
+    }
+    const tenantDir = join(tenantsDir, slug);
+    const codeDir = join(tenantDir, "code");
     const nodeModules = join(codeDir, "node_modules");
     if (!existsSync(nodeModules)) continue;
-    // Never prune node_modules for tenants with a built production site,
-    // because production bundles import runtime dependencies (e.g. postgres, stripe).
-    if (findTenantProductionEntrypoint(codeDir)) continue;
     try {
-      const stat = statSync(codeDir);
-      if (now - stat.mtimeMs > maxInactiveMs) {
+      const codeMtime = statSync(codeDir).mtimeMs;
+      let lastAccessedMtime = 0;
+      const accessFile = join(tenantDir, ".last_accessed");
+      if (existsSync(accessFile)) {
+        lastAccessedMtime = statSync(accessFile).mtimeMs;
+      }
+      const lastActivity = Math.max(codeMtime, lastAccessedMtime);
+      if (now - lastActivity > maxInactiveMs) {
         console.log(`[prune] Pruning inactive tenant node_modules: ${slug}`);
         rmSync(nodeModules, { recursive: true, force: true });
       }

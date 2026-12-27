@@ -144,15 +144,50 @@ export function isProfileAvailable(profile: ProfileStatus): boolean {
   return true;
 }
 
+function readPersistedHealth(profilePath: string): ProfileHealthCheck | null {
+  try {
+    const file = join(profilePath, ".health.json");
+    if (!existsSync(file)) return null;
+    const data = JSON.parse(readFileSync(file, "utf-8"));
+    if (data && typeof data.status === "string") {
+      return {
+        status: data.status,
+        error: data.error ?? null,
+        checkedAt: data.checkedAt ?? null,
+      };
+    }
+  } catch {}
+  return null;
+}
+
+function setProfileHealth(
+  dataDir: string,
+  name: string,
+  health: ProfileHealthCheck,
+) {
+  profileHealthMap.set(name, health);
+  try {
+    const profileDir = join(dataDir, "profiles", name);
+    if (existsSync(profileDir)) {
+      writeFileSync(
+        join(profileDir, ".health.json"),
+        JSON.stringify(health, null, 2),
+      );
+    }
+  } catch {}
+}
+
 /**
- * Records a runtime health failure (e.g. eligibility error) for a profile so failover skips it.
+ * Records a runtime health failure (e.g. eligibility error) for a profile so failover skips it
+ * immediately and persistently across runner restarts.
  */
 export function markProfileUnhealthy(
+  dataDir: string,
   name: string,
   status: "ineligible" | "error",
   error: string,
 ) {
-  profileHealthMap.set(name, {
+  setProfileHealth(dataDir, name, {
     status,
     error,
     checkedAt: new Date().toISOString(),
@@ -177,7 +212,7 @@ export async function checkProfileHealth(
       error: "Aucun jeton OAuth enregistré pour ce profil.",
       checkedAt,
     };
-    profileHealthMap.set(name, res);
+    setProfileHealth(dataDir, name, res);
     return res;
   }
 
@@ -188,7 +223,7 @@ export async function checkProfileHealth(
       error: "Binaire Antigravity CLI (agy) introuvable sur le runner.",
       checkedAt,
     };
-    profileHealthMap.set(name, res);
+    setProfileHealth(dataDir, name, res);
     return res;
   }
 
@@ -247,7 +282,7 @@ export async function checkProfileHealth(
     if (resultStatus === "SUCCESS") {
       profileThrottleMap.delete(name);
       const ok: ProfileHealthCheck = { status: "ok", error: null, checkedAt };
-      profileHealthMap.set(name, ok);
+      setProfileHealth(dataDir, name, ok);
       return ok;
     }
 
@@ -258,7 +293,7 @@ export async function checkProfileHealth(
         error: "Compte non éligible à Antigravity / Google AI.",
         checkedAt,
       };
-      profileHealthMap.set(name, ineligible);
+      setProfileHealth(dataDir, name, ineligible);
       return ineligible;
     }
 
@@ -269,7 +304,7 @@ export async function checkProfileHealth(
         error: "Quota Google atteint (429 / cooldown actif).",
         checkedAt,
       };
-      profileHealthMap.set(name, quota);
+      setProfileHealth(dataDir, name, quota);
       return quota;
     }
 
@@ -279,7 +314,7 @@ export async function checkProfileHealth(
         error: "Session Google expirée ou révoquée — reconnexion requise.",
         checkedAt,
       };
-      profileHealthMap.set(name, authErr);
+      setProfileHealth(dataDir, name, authErr);
       return authErr;
     }
 
@@ -294,7 +329,7 @@ export async function checkProfileHealth(
       error: firstLine.slice(0, 180),
       checkedAt,
     };
-    profileHealthMap.set(name, generic);
+    setProfileHealth(dataDir, name, generic);
     return generic;
   } catch (err: any) {
     const failed: ProfileHealthCheck = {
@@ -302,7 +337,7 @@ export async function checkProfileHealth(
       error: err?.message || "Erreur lors du test du profil.",
       checkedAt,
     };
-    profileHealthMap.set(name, failed);
+    setProfileHealth(dataDir, name, failed);
     return failed;
   }
 }
@@ -371,12 +406,13 @@ export function getNextHealthyProfile(
     }
   }
 
-  // 2. Try any other available non-excluded profile
-  for (const p of profiles) {
-    if (!excludeSet.has(p.name) && isProfileAvailable(p)) {
-      return p.name;
-    }
-  }
+  // 2. Prefer verified-OK available profiles first, then unchecked available profiles
+  const available = profiles.filter(
+    (p) => !excludeSet.has(p.name) && isProfileAvailable(p),
+  );
+  const verifiedOk = available.find((p) => p.health?.status === "ok");
+  if (verifiedOk) return verifiedOk.name;
+  if (available.length > 0) return available[0].name;
 
   return null;
 }
@@ -661,15 +697,24 @@ export function listStoredProfiles(dataDir: string): ProfileStatus[] {
       } catch (e) {}
     }
 
-    // Quota, cooldown & live health status
+    // Quota, cooldown & live health status (persisted across runner restarts)
     const throttledUntil = profileThrottleMap.get(name) || null;
     const isCurrentlyThrottled =
       throttledUntil !== null && Date.now() < throttledUntil;
-    const health: ProfileHealthCheck = profileHealthMap.get(name) || {
-      status: "unchecked",
-      error: null,
-      checkedAt: null,
-    };
+    let health = profileHealthMap.get(name);
+    if (!health) {
+      const persisted = readPersistedHealth(profilePath);
+      if (persisted) {
+        health = persisted;
+        profileHealthMap.set(name, persisted);
+      } else {
+        health = {
+          status: "unchecked",
+          error: null,
+          checkedAt: null,
+        };
+      }
+    }
     let quotaStatus: "ready" | "throttled" | "ineligible" | "error" = "ready";
     if (health.status === "ineligible") {
       quotaStatus = "ineligible";
@@ -788,9 +833,15 @@ export function saveProfile(
   writeFileSync(join(geminiDir, "installation_id"), installId);
   writeFileSync(join(cliDir, "installation_id"), installId);
 
-  // Clear throttle and stale health check upon fresh auth
+  // Clear throttle and stale health check (memory + disk) upon fresh auth
   profileThrottleMap.delete(name);
   profileHealthMap.delete(name);
+  try {
+    const healthFile = join(profileDir, ".health.json");
+    if (existsSync(healthFile)) {
+      rmSync(healthFile, { force: true });
+    }
+  } catch {}
 
   return profileDir;
 }

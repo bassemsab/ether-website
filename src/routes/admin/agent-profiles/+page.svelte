@@ -525,66 +525,93 @@
       </div>
     {/if}
 
-    <!-- Active OAuth Modal / Section -->
+    <!-- Active OAuth Modal Overlay -->
     {#if activeAuthProfile}
-      <div class="retro-card p-6 md:p-8 bg-surface/80 rounded-2xl space-y-6 border-2 border-brand/30">
-        <div class="flex items-center justify-between border-b border-black/10 pb-4">
-          <div class="flex items-center gap-2">
-            <span class="w-2.5 h-2.5 rounded-full bg-brand animate-pulse"></span>
-            <h2 class="font-display text-lg font-medium">
-              Connexion Google pour le profil [{activeAuthProfile}]
-            </h2>
-          </div>
-          <button
-            onclick={() => (activeAuthProfile = null)}
-            class="text-muted-foreground hover:text-foreground text-sm font-mono"
-          >
-            Annuler ✕
-          </button>
-        </div>
-
-        {#if loading && !authUrl}
-          <div class="flex items-center gap-2 text-xs font-mono text-muted-foreground">
-            <div class="w-3 h-3 border-2 border-brand border-t-transparent rounded-full animate-spin"></div>
-            <span>Génération du lien de connexion Google...</span>
-          </div>
-        {:else if authUrl}
-          <div class="space-y-4 text-xs font-mono">
-            <div class="p-4 rounded-xl bg-card border border-black/10 space-y-2">
-              <div class="font-semibold text-foreground">Étape 1 : Ouvrez le lien d'autorisation Google</div>
-              <p class="text-muted-foreground">
-                Connectez-vous au compte Google souhaité et autorisez l'accès à Google Cloud / Gemini.
-              </p>
-              <a
-                href={authUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                class="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-brand text-white font-medium shadow-retro-sm hover:bg-brand/90 transition-all text-xs"
-              >
-                <span>Ouvrir Google Login ↗</span>
-              </a>
+      <div
+        class="fixed inset-0 z-50 bg-black/45 backdrop-blur-sm flex items-center justify-center p-4"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Connexion Google"
+      >
+        <div class="retro-card w-full max-w-xl p-6 md:p-8 bg-card rounded-2xl space-y-6 border-2 border-brand/30 shadow-2xl max-h-[90vh] overflow-y-auto">
+          <div class="flex items-center justify-between border-b border-black/10 pb-4">
+            <div class="flex items-center gap-2">
+              <span class="w-2.5 h-2.5 rounded-full bg-brand animate-pulse"></span>
+              <h2 class="font-display text-lg font-medium text-foreground">
+                Connexion Google — profil [{activeAuthProfile}]
+              </h2>
             </div>
+            <button
+              onclick={() => {
+                activeAuthProfile = null;
+                authUrl = null;
+                authCode = "";
+              }}
+              class="text-muted-foreground hover:text-foreground text-sm font-mono cursor-pointer"
+            >
+              Annuler ✕
+            </button>
+          </div>
 
-            <div class="p-4 rounded-xl bg-card border border-black/10 space-y-3">
-              <div class="font-semibold text-foreground">Étape 2 : Collez le code d'autorisation</div>
-              <div class="flex items-center gap-2">
-                <input
-                  type="text"
-                  bind:value={authCode}
-                  placeholder="Collez le code Google (4/0A...)"
-                  class="flex-1 px-4 py-2 rounded-lg border border-black/15 bg-surface text-foreground placeholder:text-muted-foreground/50 focus:border-brand outline-none"
-                />
-                <button
-                  onclick={handleFinishAuth}
-                  disabled={!authCode.trim() || loading}
-                  class="px-5 py-2 rounded-lg bg-brand text-white font-medium hover:bg-brand/90 transition-all cursor-pointer disabled:opacity-50"
+          {#if error}
+            <div class="p-3 rounded-xl bg-red-500/10 border border-red-500/20 text-red-800 text-xs font-mono">
+              ⚠️ {error}
+            </div>
+          {/if}
+
+          {#if loading && !authUrl}
+            <div class="flex items-center gap-2.5 py-4 text-xs font-mono text-muted-foreground">
+              <div class="w-4 h-4 border-2 border-brand border-t-transparent rounded-full animate-spin"></div>
+              <span>Génération du lien de connexion Google...</span>
+            </div>
+          {:else if authUrl}
+            <div class="space-y-4 text-xs font-mono">
+              <div class="p-4 rounded-xl bg-surface/70 border border-black/10 space-y-2.5">
+                <div class="font-semibold text-foreground">Étape 1 : Ouvrez le lien d'autorisation Google</div>
+                <p class="text-muted-foreground leading-relaxed">
+                  Connectez-vous au compte Google souhaité, autorisez l'accès à Google Cloud / Gemini, puis copiez le code affiché.
+                </p>
+                <a
+                  href={authUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-brand text-white font-medium shadow-retro-sm hover:bg-brand/90 transition-all text-xs"
                 >
-                  {loading ? "Validation..." : "Valider"}
-                </button>
+                  <span>Ouvrir Google Login ↗</span>
+                </a>
+              </div>
+
+              <div class="p-4 rounded-xl bg-surface/70 border border-black/10 space-y-3">
+                <div class="font-semibold text-foreground">Étape 2 : Collez le code d'autorisation</div>
+                <div class="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                  <input
+                    type="text"
+                    bind:value={authCode}
+                    placeholder="Collez le code Google (4/0A...)"
+                    class="flex-1 px-4 py-2.5 rounded-lg border border-black/15 bg-card text-foreground placeholder:text-muted-foreground/50 focus:border-brand outline-none"
+                  />
+                  <button
+                    onclick={handleFinishAuth}
+                    disabled={!authCode.trim() || loading}
+                    class="px-5 py-2.5 rounded-lg bg-brand text-white font-medium hover:bg-brand/90 transition-all cursor-pointer disabled:opacity-50"
+                  >
+                    {loading ? "Validation..." : "Valider"}
+                  </button>
+                </div>
               </div>
             </div>
-          </div>
-        {/if}
+          {:else}
+            <div class="py-4 text-xs font-mono text-muted-foreground space-y-3">
+              <p>Impossible de récupérer le lien d'autorisation.</p>
+              <button
+                onclick={() => activeAuthProfile && handleStartAuth(activeAuthProfile)}
+                class="px-4 py-2 rounded-full border border-black/10 bg-surface hover:bg-surface/80 text-foreground cursor-pointer"
+              >
+                Réessayer
+              </button>
+            </div>
+          {/if}
+        </div>
       </div>
     {/if}
 
