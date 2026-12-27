@@ -1,0 +1,529 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pvc-s3-backup-script
+  namespace: ether
+data:
+  backup.py: |
+    #!/usr/bin/env python3
+    import glob
+    import hashlib
+    import json
+    import os
+    import re
+    import shutil
+    import sqlite3
+    import subprocess
+    import sys
+    import tarfile
+    import tempfile
+    import time
+    from datetime import datetime, timezone
+
+    STORAGE_ROOT = os.environ.get("STORAGE_ROOT", "/host-storage")
+    STATE_FILE = os.environ.get("STATE_FILE", "/state/hashes.json")
+    S3_BUCKET = os.environ.get("S3_BUCKET_NAME", "ether-paris")
+    AWS_REGION = os.environ.get("AWS_REGION", "eu-west-3")
+    S3_PREFIX = os.environ.get("S3_PREFIX", "pvc-backups")
+    DRY_RUN = os.environ.get("DRY_RUN", "0") == "1"
+
+    NOISY_TENANT_TABLE_RE = re.compile(
+        r"^(?:page_views|visitors|sessions|.*_sessions|email_login_codes|sqlite_sequence)$",
+        re.IGNORECASE,
+    )
+    VISITORS_BUSINESS_TABLES = [
+        "tenants",
+        "users",
+        "domain_orders",
+        "studio_chat_messages",
+        "tenant_prompt_usage",
+        "processed_stripe_events",
+    ]
+
+
+    def sha256_file(path: str) -> str:
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(65536), b""):
+                h.update(chunk)
+        return h.hexdigest()
+
+
+    def snapshot_sqlite(src_db: str, dst_db: str) -> bool:
+        """Creates a crash-consistent, WAL-replayed SQLite snapshot from a read-only mount."""
+        if not os.path.isfile(src_db):
+            return False
+        for attempt in range(2):
+            work = tempfile.mkdtemp(prefix="sqsnap_")
+            try:
+                base = os.path.basename(src_db)
+                tmp_src = os.path.join(work, base)
+                shutil.copy2(src_db, tmp_src)
+                for suffix in ("-wal", "-shm"):
+                    sidecar = src_db + suffix
+                    if os.path.isfile(sidecar):
+                        shutil.copy2(sidecar, tmp_src + suffix)
+
+                if os.path.exists(dst_db):
+                    os.remove(dst_db)
+                src_conn = sqlite3.connect(tmp_src, timeout=5)
+                dst_conn = sqlite3.connect(dst_db)
+                try:
+                    src_conn.backup(dst_conn)
+                finally:
+                    dst_conn.close()
+                    src_conn.close()
+
+                check_conn = sqlite3.connect(dst_db)
+                try:
+                    res = check_conn.execute("PRAGMA integrity_check;").fetchone()
+                    if res and res[0] == "ok":
+                        return True
+                finally:
+                    check_conn.close()
+            except Exception as e:
+                print(f"[backup] sqlite snapshot retry {attempt+1} for {src_db}: {e}", flush=True)
+                time.sleep(0.5)
+            finally:
+                shutil.rmtree(work, ignore_errors=True)
+        return False
+
+
+    def hash_sqlite_tables(db_path: str, include_tables=None, exclude_re=None) -> str:
+        """Deterministically hashes logical SQLite schema + rows, excluding noisy tables."""
+        h = hashlib.sha256()
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        try:
+            rows = conn.execute(
+                "SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+            ).fetchall()
+            for name, create_sql in rows:
+                if include_tables is not None and name not in include_tables:
+                    continue
+                if exclude_re is not None and exclude_re.match(name):
+                    continue
+                h.update(f"TABLE:{name}:{create_sql}\n".encode("utf-8"))
+                cur = conn.execute(f'SELECT * FROM "{name}"')
+                col_names = [d[0] for d in cur.description] if cur.description else []
+                h.update(("COLS:" + ",".join(col_names) + "\n").encode("utf-8"))
+                # Sort serialized rows so physical page order never affects the hash
+                serialized = []
+                for row in cur.fetchall():
+                    serialized.append(json.dumps(row, default=str, ensure_ascii=False))
+                serialized.sort()
+                for line in serialized:
+                    h.update(line.encode("utf-8"))
+                    h.update(b"\n")
+        finally:
+            conn.close()
+        return h.hexdigest()
+
+
+    def hash_directory_contents(root_dir: str, rel_prefix: str = "") -> str:
+        """Deterministically hashes file relative paths + file contents (ignores mtime)."""
+        h = hashlib.sha256()
+        if not os.path.isdir(root_dir):
+            return h.hexdigest()
+        entries = []
+        for dirpath, dirnames, filenames in os.walk(root_dir):
+            dirnames.sort()
+            for fn in sorted(filenames):
+                full = os.path.join(dirpath, fn)
+                if os.path.isfile(full) and not os.path.islink(full):
+                    rel = os.path.relpath(full, root_dir)
+                    entries.append((rel, full))
+        entries.sort(key=lambda x: x[0])
+        for rel, full in entries:
+            h.update(f"FILE:{rel_prefix}{rel}:{sha256_file(full)}\n".encode("utf-8"))
+        return h.hexdigest()
+
+
+    def hash_gitea_repos(repos_root: str) -> str:
+        """Hashes only git branch/tag refs across all bare repos (ignores packfile/gc/log churn)."""
+        h = hashlib.sha256()
+        if not os.path.isdir(repos_root):
+            return h.hexdigest()
+        git_dirs = []
+        for dirpath, dirnames, _ in os.walk(repos_root):
+            dirnames.sort()
+            for d in list(dirnames):
+                if d.endswith(".git"):
+                    git_dirs.append(os.path.join(dirpath, d))
+                    dirnames.remove(d)
+        for repo in sorted(git_dirs):
+            rel_repo = os.path.relpath(repo, repos_root)
+            h.update(f"REPO:{rel_repo}\n".encode("utf-8"))
+            packed = os.path.join(repo, "packed-refs")
+            if os.path.isfile(packed):
+                with open(packed, "r", encoding="utf-8", errors="replace") as f:
+                    for line in sorted(l.strip() for l in f if l.strip() and not l.startswith("#") and not l.startswith("^")):
+                        h.update(f"PACKED:{line}\n".encode("utf-8"))
+            for ref_sub in ("refs/heads", "refs/tags"):
+                ref_dir = os.path.join(repo, ref_sub)
+                if os.path.isdir(ref_dir):
+                    for rdp, rdns, rfns in os.walk(ref_dir):
+                        rdns.sort()
+                        for rfn in sorted(rfns):
+                            rf = os.path.join(rdp, rfn)
+                            if os.path.isfile(rf):
+                                rel_ref = os.path.relpath(rf, repo)
+                                with open(rf, "r", encoding="utf-8", errors="replace") as f:
+                                    val = f.read().strip()
+                                h.update(f"REF:{rel_ref}={val}\n".encode("utf-8"))
+        return h.hexdigest()
+
+
+    def hash_gitea_db(db_path: str) -> str:
+        """Hashes core Gitea user & repository records (ignores last_login, actions, sessions)."""
+        h = hashlib.sha256()
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        try:
+            for query in (
+                'SELECT id, lower_name, email FROM "user" ORDER BY id',
+                'SELECT id, owner_id, lower_name, is_private, default_branch FROM "repository" ORDER BY id',
+            ):
+                try:
+                    for row in conn.execute(query).fetchall():
+                        h.update((json.dumps(row, default=str) + "\n").encode("utf-8"))
+                except sqlite3.Error:
+                    pass
+        finally:
+            conn.close()
+        return h.hexdigest()
+
+
+    def prepare_ether_visitors(pvc_dir: str, stage_dir: str):
+        src_db = os.path.join(pvc_dir, "visitors.sqlite")
+        dst_db = os.path.join(stage_dir, "visitors.sqlite")
+        if not snapshot_sqlite(src_db, dst_db):
+            return None
+        digest = hash_sqlite_tables(dst_db, include_tables=VISITORS_BUSINESS_TABLES)
+        return digest
+
+
+    def prepare_tenant_storage(pvc_dir: str, stage_dir: str):
+        h = hashlib.sha256()
+        has_anything = False
+        src_db = os.path.join(pvc_dir, "app.db")
+        if os.path.isfile(src_db):
+            dst_db = os.path.join(stage_dir, "app.db")
+            if snapshot_sqlite(src_db, dst_db):
+                h.update(b"DB:" + hash_sqlite_tables(dst_db, exclude_re=NOISY_TENANT_TABLE_RE).encode())
+                has_anything = True
+
+        uploads_src = os.path.join(pvc_dir, "uploads")
+        if os.path.isdir(uploads_src) and any(os.scandir(uploads_src)):
+            shutil.copytree(uploads_src, os.path.join(stage_dir, "uploads"))
+            h.update(b"UPLOADS:" + hash_directory_contents(uploads_src).encode())
+            has_anything = True
+
+        return h.hexdigest() if has_anything else None
+
+
+    def prepare_gitea(pvc_dir: str, stage_dir: str):
+        h = hashlib.sha256()
+        has_anything = False
+
+        repos_src = os.path.join(pvc_dir, "git", "repositories")
+        if os.path.isdir(repos_src):
+            h.update(b"REPOS:" + hash_gitea_repos(repos_src).encode())
+            has_anything = True
+
+        db_src = os.path.join(pvc_dir, "data", "gitea.db")
+        db_dst = os.path.join(stage_dir, "gitea.db")
+        if os.path.isfile(db_src) and snapshot_sqlite(db_src, db_dst):
+            h.update(b"GITEA_DB:" + hash_gitea_db(db_dst).encode())
+            has_anything = True
+
+        for sub in ("custom", "ssh"):
+            sub_src = os.path.join(pvc_dir, sub)
+            if os.path.isdir(sub_src) and any(os.scandir(sub_src)):
+                h.update(f"{sub.upper()}:".encode() + hash_directory_contents(sub_src).encode())
+                has_anything = True
+
+        if not has_anything:
+            return None
+
+        # Only copy repos/custom/ssh into archive when actually building tarball (handled via build_archive callback)
+        return h.hexdigest()
+
+
+    def prepare_agent_runner(pvc_dir: str, stage_dir: str):
+        h = hashlib.sha256()
+        has_anything = False
+
+        profiles_src = os.path.join(pvc_dir, "profiles")
+        if os.path.isdir(profiles_src):
+            for name in sorted(os.listdir(profiles_src)):
+                pdir = os.path.join(profiles_src, name)
+                if not os.path.isdir(pdir):
+                    continue
+                has_anything = True
+                h.update(f"PROFILE:{name}\n".encode())
+                acc = os.path.join(pdir, "google_accounts.json")
+                if os.path.isfile(acc):
+                    h.update(f"ACC:{sha256_file(acc)}\n".encode())
+                # Hash ONLY refresh_token (ignore hourly access_token / expiry / .health.json)
+                for tok_rel in (
+                    "antigravity-oauth-token",
+                    ".gemini/antigravity-cli/antigravity-oauth-token",
+                ):
+                    tok_path = os.path.join(pdir, tok_rel)
+                    if os.path.isfile(tok_path):
+                        try:
+                            data = json.load(open(tok_path, "r", encoding="utf-8"))
+                            rt = (data.get("token") or data).get("refresh_token") or ""
+                            h.update(f"RT:{hashlib.sha256(rt.encode()).hexdigest()}\n".encode())
+                        except Exception:
+                            pass
+                        break
+
+        tenants_src = os.path.join(pvc_dir, "tenants")
+        if os.path.isdir(tenants_src):
+            for slug in sorted(os.listdir(tenants_src)):
+                tdir = os.path.join(tenants_src, slug)
+                if not os.path.isdir(tdir):
+                    continue
+                env_file = os.path.join(tdir, ".env")
+                if os.path.isfile(env_file):
+                    h.update(f"TENANT_ENV:{slug}:{sha256_file(env_file)}\n".encode())
+                    has_anything = True
+                up_dir = os.path.join(tdir, "uploads")
+                if os.path.isdir(up_dir) and any(os.scandir(up_dir)):
+                    h.update(f"TENANT_UP:{slug}:{hash_directory_contents(up_dir)}\n".encode())
+                    has_anything = True
+
+        return h.hexdigest() if has_anything else None
+
+
+    def create_archive(target_type: str, pvc_dir: str, stage_dir: str, out_tgz: str):
+        with tarfile.open(out_tgz, "w:gz", compresslevel=9) as tar:
+            if target_type in ("ether_visitors", "tenant_storage"):
+                for item in sorted(os.listdir(stage_dir)):
+                    tar.add(os.path.join(stage_dir, item), arcname=item)
+            elif target_type == "gitea":
+                db_dst = os.path.join(stage_dir, "gitea.db")
+                if os.path.isfile(db_dst):
+                    tar.add(db_dst, arcname="data/gitea.db")
+                for sub in ("git/repositories", "custom", "ssh"):
+                    full = os.path.join(pvc_dir, sub)
+                    if os.path.exists(full):
+                        tar.add(full, arcname=sub)
+            elif target_type == "agent_runner":
+                profiles_src = os.path.join(pvc_dir, "profiles")
+                if os.path.isdir(profiles_src):
+                    def exclude_cache(tarinfo):
+                        parts = tarinfo.name.split("/")
+                        if ".cache" in parts or ".pending_auth.json" in parts:
+                            return None
+                        return tarinfo
+                    tar.add(profiles_src, arcname="profiles", filter=exclude_cache)
+                tenants_src = os.path.join(pvc_dir, "tenants")
+                if os.path.isdir(tenants_src):
+                    for slug in sorted(os.listdir(tenants_src)):
+                        tdir = os.path.join(tenants_src, slug)
+                        if not os.path.isdir(tdir):
+                            continue
+                        env_file = os.path.join(tdir, ".env")
+                        if os.path.isfile(env_file):
+                            tar.add(env_file, arcname=f"tenants/{slug}/.env")
+                        up_dir = os.path.join(tdir, "uploads")
+                        if os.path.isdir(up_dir) and any(os.scandir(up_dir)):
+                            tar.add(up_dir, arcname=f"tenants/{slug}/uploads")
+
+
+    def ensure_aws_cli():
+        if shutil.which("aws"):
+            return
+        print("[backup] Real changes detected — installing aws-cli on demand...", flush=True)
+        subprocess.run(
+            ["apk", "add", "--no-cache", "aws-cli"],
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
+
+
+    def discover_targets():
+        targets = []
+        if not os.path.isdir(STORAGE_ROOT):
+            print(f"[backup] Storage root not found: {STORAGE_ROOT}", flush=True)
+            return targets
+
+        for entry in sorted(os.listdir(STORAGE_ROOT)):
+            full = os.path.join(STORAGE_ROOT, entry)
+            if not os.path.isdir(full):
+                continue
+            if entry.endswith("_ether_visitors-pvc"):
+                targets.append(("ether__visitors-pvc", "ether_visitors", full))
+            elif entry.endswith("_git_gitea-data-pvc"):
+                targets.append(("git__gitea-data-pvc", "gitea", full))
+            elif entry.endswith("_ether_agent-runner-pvc"):
+                targets.append(("ether__agent-runner-pvc", "agent_runner", full))
+            else:
+                m = re.match(r"^pvc-[^_]+_(tenant-[^_]+)_tenant-storage$", entry)
+                if m:
+                    ns = m.group(1)
+                    targets.append((f"{ns}__tenant-storage", "tenant_storage", full))
+        return targets
+
+
+    def main():
+        os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
+        prev_hashes = {}
+        if os.path.isfile(STATE_FILE):
+            try:
+                prev_hashes = json.load(open(STATE_FILE, "r", encoding="utf-8"))
+            except Exception:
+                prev_hashes = {}
+
+        targets = discover_targets()
+        print(f"[backup] Scanning {len(targets)} Ether Studio PVC targets (DRY_RUN={DRY_RUN})...", flush=True)
+
+        ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        changed_jobs = []
+        skipped = 0
+
+        for name, ttype, pvc_dir in targets:
+            stage_dir = tempfile.mkdtemp(prefix=f"stage_{name}_")
+            try:
+                if ttype == "ether_visitors":
+                    digest = prepare_ether_visitors(pvc_dir, stage_dir)
+                elif ttype == "tenant_storage":
+                    digest = prepare_tenant_storage(pvc_dir, stage_dir)
+                elif ttype == "gitea":
+                    digest = prepare_gitea(pvc_dir, stage_dir)
+                elif ttype == "agent_runner":
+                    digest = prepare_agent_runner(pvc_dir, stage_dir)
+                else:
+                    digest = None
+
+                if not digest:
+                    print(f"[backup] SKIP {name} (empty)", flush=True)
+                    shutil.rmtree(stage_dir, ignore_errors=True)
+                    skipped += 1
+                    continue
+
+                if prev_hashes.get(name) == digest:
+                    print(f"[backup] UNCHANGED {name} ({digest[:12]}) — 0 S3 calls", flush=True)
+                    shutil.rmtree(stage_dir, ignore_errors=True)
+                    skipped += 1
+                    continue
+
+                changed_jobs.append((name, ttype, pvc_dir, stage_dir, digest))
+            except Exception as e:
+                print(f"[backup] ERROR scanning {name}: {e}", flush=True)
+                shutil.rmtree(stage_dir, ignore_errors=True)
+
+        if not changed_jobs:
+            print(f"[backup] Done: 0 changed, {skipped} unchanged/skipped. Zero S3 requests made.", flush=True)
+            return
+
+        if not DRY_RUN:
+            ensure_aws_cli()
+
+        uploaded = 0
+        new_hashes = dict(prev_hashes)
+        for name, ttype, pvc_dir, stage_dir, digest in changed_jobs:
+            tgz_path = os.path.join(tempfile.gettempdir(), f"{name}-{ts}.tar.gz")
+            try:
+                create_archive(ttype, pvc_dir, stage_dir, tgz_path)
+                size_kb = os.path.getsize(tgz_path) / 1024.0
+                dest = f"s3://{S3_BUCKET}/{S3_PREFIX}/{name}/{ts}.tar.gz"
+                if DRY_RUN:
+                    print(f"[backup] DRY-RUN WOULD UPLOAD {name} ({size_kb:.1f} KiB, hash={digest[:12]}) -> {dest}", flush=True)
+                else:
+                    subprocess.run(
+                        ["aws", "s3", "cp", tgz_path, dest, "--region", AWS_REGION, "--only-show-errors"],
+                        check=True,
+                    )
+                    new_hashes[name] = digest
+                    uploaded += 1
+                    print(f"[backup] UPLOADED {name} ({size_kb:.1f} KiB, hash={digest[:12]}) -> {dest}", flush=True)
+            finally:
+                shutil.rmtree(stage_dir, ignore_errors=True)
+                if os.path.exists(tgz_path):
+                    os.remove(tgz_path)
+
+        if not DRY_RUN and uploaded > 0:
+            tmp_state = STATE_FILE + ".tmp"
+            with open(tmp_state, "w", encoding="utf-8") as f:
+                json.dump(new_hashes, f, indent=2, sort_keys=True)
+            os.replace(tmp_state, STATE_FILE)
+
+        print(f"[backup] Completed: {uploaded} uploaded, {skipped} skipped.", flush=True)
+
+
+    if __name__ == "__main__":
+        main()
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: ether-pvc-backup
+  namespace: ether
+  labels:
+    app: ether-pvc-backup
+spec:
+  schedule: "0 */6 * * *"
+  timeZone: "Etc/UTC"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      activeDeadlineSeconds: 600
+      backoffLimit: 1
+      template:
+        spec:
+          restartPolicy: OnFailure
+          containers:
+            - name: pvc-backup
+              image: python:3.12-alpine
+              imagePullPolicy: IfNotPresent
+              command: ["python3", "/scripts/backup.py"]
+              env:
+                - name: AWS_REGION
+                  value: "eu-west-3"
+                - name: S3_BUCKET_NAME
+                  value: "ether-paris"
+                - name: S3_PREFIX
+                  value: "pvc-backups"
+                - name: AWS_ACCESS_KEY_ID
+                  valueFrom:
+                    secretKeyRef:
+                      name: ami-secrets
+                      key: AWS_ACCESS_KEY_ID
+                - name: AWS_SECRET_ACCESS_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      name: ami-secrets
+                      key: AWS_SECRET_ACCESS_KEY
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 64Mi
+                limits:
+                  cpu: 500m
+                  memory: 256Mi
+              volumeMounts:
+                - name: host-storage
+                  mountPath: /host-storage
+                  readOnly: true
+                - name: backup-state
+                  mountPath: /state
+                - name: script
+                  mountPath: /scripts
+                  readOnly: true
+          volumes:
+            - name: host-storage
+              hostPath:
+                path: /var/lib/rancher/k3s/storage
+                type: Directory
+            - name: backup-state
+              hostPath:
+                path: /var/lib/ether-pvc-backup-state
+                type: DirectoryOrCreate
+            - name: script
+              configMap:
+                name: pvc-s3-backup-script
+                defaultMode: 0555
