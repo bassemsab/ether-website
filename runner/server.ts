@@ -1325,25 +1325,68 @@ function findTenantProductionEntrypoint(
   return null;
 }
 
+const tenantProdLaunchLocks = new Map<string, Promise<number>>();
+
 async function getOrLaunchTenantProdServer(slug: string): Promise<number> {
   const existing = tenantProdServers.get(slug);
-  if (existing && existing.proc.exitCode === null && !existing.proc.killed) {
+  if (
+    existing &&
+    existing.ready &&
+    existing.proc.exitCode === null &&
+    !existing.proc.killed
+  ) {
     existing.lastActive = Date.now();
     return existing.port;
   }
-  if (existing) {
+
+  const inFlight = tenantProdLaunchLocks.get(slug);
+  if (inFlight) {
+    return inFlight;
+  }
+
+  if (existing && (existing.proc.exitCode !== null || existing.proc.killed)) {
     tenantProdServers.delete(slug);
   }
 
-  const codeDir = await ensureTenantCodebase(slug);
-  const tenantUser = ensureTenantSystemUser(slug);
-  const isRoot = isLinuxRoot();
-  const port = nextAvailableProdPort++;
-  const dbPath = join(DATA_DIR, "tenants", slug, "app.db");
-  const tenantEnv = getTenantEnv(slug, codeDir);
-  const extraEnvArgs = Object.entries(tenantEnv).map(([k, v]) => `${k}=${v}`);
+  const launchPromise = (async (): Promise<number> => {
+    const codeDir = await ensureTenantCodebase(slug);
+    const tenantUser = ensureTenantSystemUser(slug);
+    const isRoot = isLinuxRoot();
+    const port = nextAvailableProdPort++;
+    const dbPath = join(DATA_DIR, "tenants", slug, "app.db");
+    const tenantEnv = getTenantEnv(slug, codeDir);
+    const extraEnvArgs = Object.entries(tenantEnv).map(
+      ([k, v]) => `${k}=${v}`,
+    );
 
-  let entrypoint = findTenantProductionEntrypoint(codeDir);
+    // Ensure runtime node_modules exist if package.json is present (e.g. after a prune or fresh clone)
+    if (
+      existsSync(join(codeDir, "package.json")) &&
+      !existsSync(join(codeDir, "node_modules"))
+    ) {
+      console.log(
+        `[Prod Launch] Restoring missing node_modules for tenant '${slug}'...`,
+      );
+      const installCmd = isRoot
+        ? [
+            "runuser",
+            "-u",
+            tenantUser,
+            "--",
+            "sh",
+            "-c",
+            "bun install --frozen-lockfile || bun install",
+          ]
+        : ["sh", "-c", "bun install --frozen-lockfile || bun install"];
+      const installProc = Bun.spawn(installCmd, {
+        cwd: codeDir,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      await installProc.exited;
+    }
+
+    let entrypoint = findTenantProductionEntrypoint(codeDir);
   if (!entrypoint) {
     let buildPromise = tenantBuildLocks.get(slug);
     if (!buildPromise) {
@@ -1477,8 +1520,11 @@ async function getOrLaunchTenantProdServer(slug: string): Promise<number> {
   });
 
   for (let attempt = 0; attempt < 30; attempt++) {
+    if (proc.exitCode !== null) break;
     try {
-      const ping = await fetch(`http://127.0.0.1:${port}`);
+      const ping = await fetch(`http://127.0.0.1:${port}`, {
+        signal: AbortSignal.timeout(1000),
+      });
       if (ping.status < 500) {
         instance.ready = true;
         break;
@@ -1487,7 +1533,25 @@ async function getOrLaunchTenantProdServer(slug: string): Promise<number> {
     await new Promise((r) => setTimeout(r, 150));
   }
 
+  if (!instance.ready && proc.exitCode !== null) {
+    if (tenantProdServers.get(slug) === instance) {
+      tenantProdServers.delete(slug);
+    }
+  } else {
+    instance.ready = true;
+  }
+
   return port;
+  })();
+
+  tenantProdLaunchLocks.set(slug, launchPromise);
+  try {
+    return await launchPromise;
+  } finally {
+    if (tenantProdLaunchLocks.get(slug) === launchPromise) {
+      tenantProdLaunchLocks.delete(slug);
+    }
+  }
 }
 
 /**
@@ -1951,7 +2015,13 @@ const server = Bun.serve({
         try {
           proxyRes = await doProxyFetch(prodPort);
         } catch {
-          stopTenantProdServer(tenantSlug);
+          // Only restart if no launch is already in flight and the same port failed
+          if (
+            !tenantProdLaunchLocks.has(tenantSlug) &&
+            tenantProdServers.get(tenantSlug)?.port === prodPort
+          ) {
+            stopTenantProdServer(tenantSlug);
+          }
           prodPort = await getOrLaunchTenantProdServer(tenantSlug);
           proxyRes = await doProxyFetch(prodPort);
         }
@@ -4094,11 +4164,15 @@ function pruneInactiveTenants() {
   const now = Date.now();
   const maxInactiveMs = 14 * 24 * 60 * 60 * 1000;
   for (const slug of readdirSync(tenantsDir)) {
-    if (tenantDevServers.has(slug)) continue;
-    const nodeModules = join(tenantsDir, slug, "code", "node_modules");
+    if (tenantDevServers.has(slug) || tenantProdServers.has(slug)) continue;
+    const codeDir = join(tenantsDir, slug, "code");
+    const nodeModules = join(codeDir, "node_modules");
     if (!existsSync(nodeModules)) continue;
+    // Never prune node_modules for tenants with a built production site,
+    // because production bundles import runtime dependencies (e.g. postgres, stripe).
+    if (findTenantProductionEntrypoint(codeDir)) continue;
     try {
-      const stat = statSync(join(tenantsDir, slug, "code"));
+      const stat = statSync(codeDir);
       if (now - stat.mtimeMs > maxInactiveMs) {
         console.log(`[prune] Pruning inactive tenant node_modules: ${slug}`);
         rmSync(nodeModules, { recursive: true, force: true });
