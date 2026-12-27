@@ -197,6 +197,18 @@ data:
         dst_db = os.path.join(stage_dir, "visitors.sqlite")
         if not snapshot_sqlite(src_db, dst_db):
             return None
+        # Strip noisy ephemeral hit/session tables from the backup snapshot so it stays tiny (~20 KiB instead of 500+ MiB)
+        conn = sqlite3.connect(dst_db)
+        try:
+            for tbl in ("visitors", "sessions", "email_login_codes"):
+                try:
+                    conn.execute(f'DELETE FROM "{tbl}"')
+                except sqlite3.Error:
+                    pass
+            conn.commit()
+            conn.execute("VACUUM")
+        finally:
+            conn.close()
         digest = hash_sqlite_tables(dst_db, include_tables=VISITORS_BUSINESS_TABLES)
         return digest
 
@@ -312,12 +324,28 @@ data:
             elif target_type == "agent_runner":
                 profiles_src = os.path.join(pvc_dir, "profiles")
                 if os.path.isdir(profiles_src):
-                    def exclude_cache(tarinfo):
-                        parts = tarinfo.name.split("/")
-                        if ".cache" in parts or ".pending_auth.json" in parts:
-                            return None
-                        return tarinfo
-                    tar.add(profiles_src, arcname="profiles", filter=exclude_cache)
+                    keep_files = {
+                        "google_accounts.json",
+                        "settings.json",
+                        "antigravity-oauth-token",
+                        "jetski-standalone-oauth-token",
+                        "installation_id",
+                        "gcloud_adc.json",
+                    }
+                    for name in sorted(os.listdir(profiles_src)):
+                        pdir = os.path.join(profiles_src, name)
+                        if not os.path.isdir(pdir):
+                            continue
+                        for rel_dir in ("", ".gemini", ".gemini/antigravity-cli"):
+                            d = os.path.join(pdir, rel_dir) if rel_dir else pdir
+                            if not os.path.isdir(d):
+                                continue
+                            for fn in sorted(os.listdir(d)):
+                                if fn in keep_files:
+                                    full = os.path.join(d, fn)
+                                    if os.path.isfile(full):
+                                        arc = os.path.join("profiles", name, rel_dir, fn) if rel_dir else os.path.join("profiles", name, fn)
+                                        tar.add(full, arcname=arc)
                 tenants_src = os.path.join(pvc_dir, "tenants")
                 if os.path.isdir(tenants_src):
                     for slug in sorted(os.listdir(tenants_src)):
@@ -438,17 +466,16 @@ data:
                     )
                     new_hashes[name] = digest
                     uploaded += 1
+                    # Persist hash incrementally after each successful upload
+                    tmp_state = STATE_FILE + ".tmp"
+                    with open(tmp_state, "w", encoding="utf-8") as f:
+                        json.dump(new_hashes, f, indent=2, sort_keys=True)
+                    os.replace(tmp_state, STATE_FILE)
                     print(f"[backup] UPLOADED {name} ({size_kb:.1f} KiB, hash={digest[:12]}) -> {dest}", flush=True)
             finally:
                 shutil.rmtree(stage_dir, ignore_errors=True)
                 if os.path.exists(tgz_path):
                     os.remove(tgz_path)
-
-        if not DRY_RUN and uploaded > 0:
-            tmp_state = STATE_FILE + ".tmp"
-            with open(tmp_state, "w", encoding="utf-8") as f:
-                json.dump(new_hashes, f, indent=2, sort_keys=True)
-            os.replace(tmp_state, STATE_FILE)
 
         print(f"[backup] Completed: {uploaded} uploaded, {skipped} skipped.", flush=True)
 
