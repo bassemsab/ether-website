@@ -1,4 +1,4 @@
-import { existsSync, statSync } from "fs";
+import { existsSync, readFileSync, statSync, writeFileSync } from "fs";
 import { join, resolve } from "path";
 
 const PORT = parseInt(process.env.PORT || "3000", 10);
@@ -8,6 +8,43 @@ const INTERNAL_PORT = 3001;
 let lastRequestTimestamp = Date.now();
 let ssrProc: any = null;
 let ssrReady = false;
+let ssrStartLock: Promise<void> | null = null;
+
+async function ensureRuntimeDependencies() {
+  const pkgPath = join(APP_DIR, "package.json");
+  if (!existsSync(pkgPath)) return;
+  try {
+    const pkg = JSON.parse(readFileSync(pkgPath, "utf-8"));
+    const deps = pkg?.dependencies || {};
+    if (Object.keys(deps).length === 0) return;
+
+    const markerPath = join(APP_DIR, "node_modules", ".ether-prod-deps");
+    const pkgMtime = statSync(pkgPath).mtimeMs;
+    if (existsSync(markerPath) && statSync(markerPath).mtimeMs >= pkgMtime) {
+      return;
+    }
+
+    console.log(
+      `[Tenant Runner] Installing production dependencies (${Object.keys(deps).length} packages)...`,
+    );
+    const installProc = Bun.spawn(
+      ["sh", "-c", "bun install --production --frozen-lockfile || bun install --production"],
+      {
+        cwd: APP_DIR,
+        stdout: "inherit",
+        stderr: "inherit",
+      },
+    );
+    const code = await installProc.exited;
+    if (code === 0 && existsSync(join(APP_DIR, "node_modules"))) {
+      try {
+        writeFileSync(markerPath, String(Date.now()));
+      } catch {}
+    }
+  } catch (err: any) {
+    console.warn("[Tenant Runner] Dependency check warning:", err?.message);
+  }
+}
 
 function isBotScannerProbe(pathname: string): boolean {
   return (
@@ -41,41 +78,66 @@ function findEntrypoint(): {
 
 async function ensureSsrServer(entry: { type: string; path: string }) {
   if (entry.type === "dist") return;
-  if (ssrProc && ssrProc.exitCode === null) return;
+  if (ssrProc && ssrProc.exitCode === null && ssrReady) return;
+  if (ssrStartLock) return ssrStartLock;
 
-  const dbPath = process.env.DB_PATH || join(APP_DIR, "app.db");
-  const env: Record<string, string> = {
-    ...process.env,
-    PORT: String(INTERNAL_PORT),
-    HOST: "127.0.0.1",
-    DB_PATH: dbPath,
-    NODE_ENV: "production",
-  };
-
-  console.log(
-    `[Tenant Runner] Starting SSR process (${entry.type}) on internal port ${INTERNAL_PORT}...`,
-  );
-  ssrProc = Bun.spawn(["bun", entry.path], {
-    cwd: APP_DIR,
-    env,
-    stdout: "inherit",
-    stderr: "inherit",
-  });
-
-  // Wait for internal SSR server to be ready
-  for (let attempt = 0; attempt < 30; attempt++) {
+  ssrStartLock = (async () => {
     try {
-      const ping = await fetch(
-        `http://127.0.0.1:${INTERNAL_PORT}/api/_health`,
-      ).catch(() => fetch(`http://127.0.0.1:${INTERNAL_PORT}/`));
-      if (ping.status < 500) {
-        ssrReady = true;
-        console.log(`[Tenant Runner] SSR server is ready.`);
-        break;
+      await ensureRuntimeDependencies();
+
+      const dbPath = process.env.DB_PATH || join(APP_DIR, "app.db");
+      const env: Record<string, string> = {
+        ...process.env,
+        PORT: String(INTERNAL_PORT),
+        HOST: "127.0.0.1",
+        DB_PATH: dbPath,
+        NODE_ENV: "production",
+      };
+
+      console.log(
+        `[Tenant Runner] Starting SSR process (${entry.type}) on internal port ${INTERNAL_PORT}...`,
+      );
+      ssrReady = false;
+      const proc = Bun.spawn(["bun", entry.path], {
+        cwd: APP_DIR,
+        env,
+        stdout: "inherit",
+        stderr: "inherit",
+      });
+      ssrProc = proc;
+      proc.exited.then(() => {
+        if (ssrProc === proc) {
+          ssrReady = false;
+          ssrProc = null;
+        }
+      });
+
+      // Wait for internal SSR server to be ready
+      for (let attempt = 0; attempt < 50; attempt++) {
+        if (proc.exitCode !== null) break;
+        try {
+          const ping = await fetch(
+            `http://127.0.0.1:${INTERNAL_PORT}/api/_health`,
+            { signal: AbortSignal.timeout(500) },
+          ).catch(() =>
+            fetch(`http://127.0.0.1:${INTERNAL_PORT}/`, {
+              signal: AbortSignal.timeout(500),
+            }),
+          );
+          if (ping.status < 500) {
+            ssrReady = true;
+            console.log(`[Tenant Runner] SSR server is ready.`);
+            break;
+          }
+        } catch {}
+        await new Promise((r) => setTimeout(r, 150));
       }
-    } catch {}
-    await new Promise((r) => setTimeout(r, 100));
-  }
+    } finally {
+      ssrStartLock = null;
+    }
+  })();
+
+  return ssrStartLock;
 }
 
 function getHoldingPageHtml(brandName: string): string {

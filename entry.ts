@@ -11,7 +11,51 @@ const { httpserver, websocket } = handler_default(build_options.assets ?? true);
 const DB_PATH = process.env.DB_PATH || "/data/visitors.sqlite";
 let tenantLastActive = Date.now();
 let knownTenantsCache: Set<string> = new Set();
+let customDomainToSlugCache: Map<string, string> = new Map();
 let knownTenantsLoadedAt = 0;
+
+function refreshTenantRoutingCache(force: boolean = false) {
+  const now = Date.now();
+  if (!force && now - knownTenantsLoadedAt < 5000) return;
+  if (!existsSync(DB_PATH)) return;
+  try {
+    const db = new Database(DB_PATH, { readonly: true });
+    try {
+      const rows = db
+        .query("SELECT slug, custom_domain FROM tenants WHERE slug IS NOT NULL")
+        .all() as { slug: string; custom_domain: string | null }[];
+      const slugs = new Set<string>();
+      const domains = new Map<string, string>();
+      for (const r of rows) {
+        const slug = String(r.slug).trim().toLowerCase();
+        if (!slug) continue;
+        slugs.add(slug);
+        if (r.custom_domain) {
+          const clean = String(r.custom_domain)
+            .trim()
+            .toLowerCase()
+            .replace(/^https?:\/\//, "")
+            .replace(/\/+$/, "");
+          if (clean) {
+            domains.set(clean, slug);
+            if (clean.startsWith("www.")) {
+              domains.set(clean.slice(4), slug);
+            } else {
+              domains.set(`www.${clean}`, slug);
+            }
+          }
+        }
+      }
+      knownTenantsCache = slugs;
+      customDomainToSlugCache = domains;
+      knownTenantsLoadedAt = now;
+    } finally {
+      db.close();
+    }
+  } catch (err: any) {
+    console.warn("[Entry] Failed to query known tenants:", err?.message);
+  }
+}
 
 /**
  * Checks whether a subdomain slug belongs to a real Ether Studio tenant in SQLite.
@@ -21,36 +65,18 @@ let knownTenantsLoadedAt = 0;
 function isKnownTenantSlug(slug: string): boolean {
   const normalized = slug.trim().toLowerCase();
   if (!normalized) return false;
-
-  const now = Date.now();
-  if (knownTenantsCache.has(normalized) && now - knownTenantsLoadedAt < 5000) {
-    return true;
-  }
-
-  // Refresh from SQLite if cache expired OR slug missed (so brand new tenants resolve immediately)
-  if (now - knownTenantsLoadedAt >= 5000 || !knownTenantsCache.has(normalized)) {
-    if (!existsSync(DB_PATH)) {
-      return false;
-    }
-    try {
-      const db = new Database(DB_PATH, { readonly: true });
-      try {
-        const rows = db
-          .query("SELECT slug FROM tenants WHERE slug IS NOT NULL")
-          .all() as { slug: string }[];
-        knownTenantsCache = new Set(
-          rows.map((r) => String(r.slug).trim().toLowerCase()),
-        );
-        knownTenantsLoadedAt = now;
-      } finally {
-        db.close();
-      }
-    } catch (err: any) {
-      console.warn("[Entry] Failed to query known tenants:", err?.message);
-    }
-  }
-
+  refreshTenantRoutingCache(!knownTenantsCache.has(normalized));
   return knownTenantsCache.has(normalized);
+}
+
+/**
+ * Resolves a custom domain (e.g. rosee-minerale.fr, www.rosee-minerale.fr) to its tenant slug.
+ */
+function resolveTenantByCustomDomain(host: string): string | null {
+  const normalized = host.trim().toLowerCase();
+  if (!normalized) return null;
+  refreshTenantRoutingCache(!customDomainToSlugCache.has(normalized));
+  return customDomainToSlugCache.get(normalized) || null;
 }
 
 function buildWakeupResponse(isPreview: boolean): Response {
@@ -557,6 +583,35 @@ const serverOptions: any = {
         } catch (err: any) {
           console.warn(`[Tenant proxy failed for ${candidate}]:`, err.message);
         }
+      }
+    }
+
+    // 4. Check if host is a custom tenant domain (e.g. rosee-minerale.fr, sabbaghmedical.com)
+    if (
+      host &&
+      host !== "ether.paris" &&
+      host !== "www.ether.paris" &&
+      host !== "studio.ether.paris" &&
+      !host.endsWith(".ether.paris") &&
+      host !== "localhost" &&
+      host !== "127.0.0.1"
+    ) {
+      const customSlug = resolveTenantByCustomDomain(host);
+      if (customSlug) {
+        try {
+          const proxied = await handleTenantProdRequest(
+            customSlug,
+            req,
+            rawHost,
+          );
+          if (proxied) return proxied;
+        } catch (err: any) {
+          console.warn(
+            `[Custom domain proxy failed for ${host} -> ${customSlug}]:`,
+            err.message,
+          );
+        }
+        return buildWakeupResponse(false);
       }
     }
 

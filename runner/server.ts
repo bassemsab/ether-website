@@ -1859,6 +1859,7 @@ const server = Bun.serve({
         "public",
         "uploads",
         "package.json",
+        "bun.lock",
       ];
       const archiveEntries = possibleEntries.filter((e) =>
         existsSync(join(codeDir, e)),

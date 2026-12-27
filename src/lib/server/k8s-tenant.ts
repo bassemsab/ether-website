@@ -38,9 +38,9 @@ export function generateTenantManifests(config: TenantK8sConfig): string {
         pathType: Prefix
         backend:
           service:
-            name: web-prod
+            name: ether-website
             port:
-              number: 3000`,
+              number: 80`,
       )
       .join("\n");
 
@@ -48,8 +48,11 @@ export function generateTenantManifests(config: TenantK8sConfig): string {
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
-  name: web-ingress
-  namespace: ${config.namespace}
+  name: custom-domain-${config.slug}
+  namespace: ether
+  labels:
+    role: tenant-custom-domain
+    slug: ${config.slug}
   annotations:
     cert-manager.io/cluster-issuer: letsencrypt-prod
     nginx.ingress.kubernetes.io/limit-rps: "25"
@@ -288,7 +291,27 @@ export async function applyTenantK8s(
     }
   } catch {}
 
-  // 3. Apply manifests
+  // 3. Remove legacy tenant-namespace Ingress if custom domain is now routed via ether/ether-website
+  if (config.customDomain) {
+    try {
+      const delOldIng = Bun.spawn({
+        cmd: [
+          "kubectl",
+          "delete",
+          "ingress",
+          "web-ingress",
+          "-n",
+          config.namespace,
+          "--ignore-not-found",
+        ],
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      await delOldIng.exited;
+    } catch {}
+  }
+
+  // 4. Apply manifests
   const manifests = generateTenantManifests(config);
   const tempPath = `/tmp/k8s-tenant-${config.slug}.yaml`;
 
