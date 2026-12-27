@@ -66,15 +66,22 @@ export interface AgentTurnResult {
   prevCommitHash?: string;
 }
 
+export interface RunnerProfileHealth {
+  status: "ok" | "ineligible" | "quota" | "error" | "unchecked";
+  error: string | null;
+  checkedAt: string | null;
+}
+
 export interface RunnerProfileInfo {
   name: string;
   email: string | null;
   hasToken: boolean;
   isExpired: boolean;
   expiryDate: string | null;
-  quotaStatus?: "ready" | "throttled";
+  quotaStatus?: "ready" | "throttled" | "ineligible" | "error";
   throttledUntil?: number | null;
   turnsCount?: number;
+  health?: RunnerProfileHealth;
 }
 
 const RUNNER_ENDPOINT =
@@ -192,35 +199,72 @@ export async function streamAgyPrompt(
 /**
  * Fetches the list of active Google profiles and their health status from the runner daemon.
  */
-export async function getRunnerProfiles(): Promise<RunnerProfileInfo[]> {
+export async function getRunnerProfiles(
+  verify: boolean = false,
+): Promise<RunnerProfileInfo[]> {
   try {
-    const res = await fetch(`${RUNNER_ENDPOINT}/profiles`, {
-      signal: AbortSignal.timeout(4000),
+    const endpoint = verify
+      ? `${RUNNER_ENDPOINT}/profiles?verify=1`
+      : `${RUNNER_ENDPOINT}/profiles`;
+    const res = await fetch(endpoint, {
+      signal: AbortSignal.timeout(verify ? 45000 : 4000),
     });
     if (res.ok) {
       const data = (await res.json()) as any;
       return data.profiles || [];
     }
   } catch (err) {
-    // Fallback default profiles if runner is offline
+    // Fallback empty if runner is offline
   }
 
-  return [
-    {
-      name: "primary",
-      email: "primary@ether.paris",
-      hasToken: true,
-      isExpired: false,
-      expiryDate: null,
-    },
-    {
-      name: "secondary",
-      email: "secondary@ether.paris",
-      hasToken: true,
-      isExpired: false,
-      expiryDate: null,
-    },
-  ];
+  return [];
+}
+
+/**
+ * Triggers a live health/eligibility verification via agy on the runner daemon.
+ */
+export async function verifyRunnerProfiles(
+  profile?: string,
+): Promise<RunnerProfileInfo[]> {
+  const res = await fetch(`${RUNNER_ENDPOINT}/profiles/verify`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(profile ? { profile } : {}),
+    signal: AbortSignal.timeout(45000),
+  });
+
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(
+      err.error || `Échec de vérification des profils (${res.status})`,
+    );
+  }
+
+  const data = (await res.json()) as any;
+  return data.profiles || [];
+}
+
+/**
+ * Deletes a stored Google profile slot on the runner daemon.
+ */
+export async function deleteRunnerProfile(
+  profile: string,
+): Promise<{ success: boolean; deleted: string; profiles: RunnerProfileInfo[] }> {
+  const res = await fetch(`${RUNNER_ENDPOINT}/profiles/delete`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ profile }),
+    signal: AbortSignal.timeout(10000),
+  });
+
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(
+      err.error || `Erreur lors de la suppression du profil (${res.status})`,
+    );
+  }
+
+  return (await res.json()) as any;
 }
 
 /**

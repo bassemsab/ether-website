@@ -71,6 +71,9 @@ import {
   fetchUserEmail,
   saveProfile,
   createEmptyProfile,
+  deleteProfile,
+  checkAllProfilesHealth,
+  markProfileUnhealthy,
   injectProfileIntoTenantSandbox,
   markProfileThrottled,
   getNextHealthyProfile,
@@ -3254,13 +3257,62 @@ const server = Bun.serve({
       );
     }
 
-    // List Profiles with Quota Telemetry
+    // List Profiles with Quota Telemetry (supports ?verify=1 for live agy check)
     if (path === "/profiles" && req.method === "GET") {
-      const profiles = listStoredProfiles(DATA_DIR);
+      const verify = url.searchParams.get("verify") === "1";
+      const targetProfile = url.searchParams.get("profile") || undefined;
+      const profiles = verify
+        ? await checkAllProfilesHealth(DATA_DIR, targetProfile)
+        : listStoredProfiles(DATA_DIR);
       return Response.json(
-        { success: true, profiles },
+        { success: true, profiles, verified: verify },
         { headers: corsHeaders },
       );
+    }
+
+    // Live Health Check for Profiles (runs agy check to detect ineligible/revoked/throttled accounts)
+    if (path === "/profiles/verify" && req.method === "POST") {
+      try {
+        const body = (await req.json().catch(() => ({}))) as any;
+        const targetProfile = body?.profile
+          ? String(body.profile).trim()
+          : undefined;
+        const profiles = await checkAllProfilesHealth(DATA_DIR, targetProfile);
+        return Response.json(
+          { success: true, profiles, verified: true },
+          { headers: corsHeaders },
+        );
+      } catch (err: any) {
+        return Response.json(
+          { success: false, error: err.message },
+          { status: 500, headers: corsHeaders },
+        );
+      }
+    }
+
+    // Delete a Stored Profile Slot
+    if (path === "/profiles/delete" && req.method === "POST") {
+      try {
+        const body = (await req.json()) as any;
+        const profile = (body.profile || "").trim();
+        if (!profile) {
+          return Response.json(
+            { success: false, error: "Profile name is required" },
+            { status: 400, headers: corsHeaders },
+          );
+        }
+        deleteProfile(DATA_DIR, profile);
+        const profiles = listStoredProfiles(DATA_DIR);
+        return Response.json(
+          { success: true, deleted: profile, profiles },
+          { headers: corsHeaders },
+        );
+      } catch (err: any) {
+        return Response.json(
+          { success: false, error: err.message },
+          { status: 400, headers: corsHeaders },
+        );
+      }
     }
 
     // Create New Profile Slot (e.g. profile-3, profile-4)
@@ -3716,12 +3768,27 @@ const server = Bun.serve({
 
                     const combinedOutput = `${fullOutput} ${stderrText} ${cliResultError}`;
                     const quotaHit = isQuotaError(combinedOutput);
-
-                    if (quotaHit) {
-                      console.warn(
-                        `[Runner] Quota limit detected on profile [${activeProfile}]. Auto-failing over...`,
+                    const eligibilityHit =
+                      /eligibility check failed|not eligible/i.test(
+                        combinedOutput,
                       );
-                      markProfileThrottled(activeProfile, 3 * 60 * 1000);
+
+                    if (quotaHit || eligibilityHit) {
+                      if (eligibilityHit) {
+                        console.warn(
+                          `[Runner] Account eligibility failure on profile [${activeProfile}]. Marking ineligible and auto-failing over...`,
+                        );
+                        markProfileUnhealthy(
+                          activeProfile,
+                          "ineligible",
+                          "Compte non éligible à Antigravity / Google AI.",
+                        );
+                      } else {
+                        console.warn(
+                          `[Runner] Quota limit detected on profile [${activeProfile}]. Auto-failing over...`,
+                        );
+                        markProfileThrottled(activeProfile, 3 * 60 * 1000);
+                      }
 
                       const nextProfile = getNextHealthyProfile(
                         DATA_DIR,
@@ -3730,7 +3797,9 @@ const server = Bun.serve({
                       );
                       if (nextProfile) {
                         sendEvent("chunk", {
-                          text: `\n🔄 *Quota Google atteint sur le profil [${activeProfile}]. Basculement automatique vers le profil sain [${nextProfile}]...*\n\n`,
+                          text: eligibilityHit
+                            ? `\n🔄 *Profil [${activeProfile}] non éligible. Basculement automatique vers [${nextProfile}]...*\n\n`
+                            : `\n🔄 *Quota Google atteint sur le profil [${activeProfile}]. Basculement automatique vers le profil sain [${nextProfile}]...*\n\n`,
                         });
                         activeProfile = nextProfile;
                         continue; // Retry with next profile
@@ -3968,12 +4037,25 @@ const server = Bun.serve({
 
               const combinedOutput = `${stdout} ${stderr}`;
               const quotaHit = isQuotaError(combinedOutput);
+              const eligibilityHit =
+                /eligibility check failed|not eligible/i.test(combinedOutput);
 
-              if (quotaHit) {
-                console.warn(
-                  `[Runner] Quota limit detected on profile [${activeProfile}]. Auto-failing over...`,
-                );
-                markProfileThrottled(activeProfile, 3 * 60 * 1000);
+              if (quotaHit || eligibilityHit) {
+                if (eligibilityHit) {
+                  console.warn(
+                    `[Runner] Account eligibility failure on profile [${activeProfile}]. Marking ineligible and auto-failing over...`,
+                  );
+                  markProfileUnhealthy(
+                    activeProfile,
+                    "ineligible",
+                    "Compte non éligible à Antigravity / Google AI.",
+                  );
+                } else {
+                  console.warn(
+                    `[Runner] Quota limit detected on profile [${activeProfile}]. Auto-failing over...`,
+                  );
+                  markProfileThrottled(activeProfile, 3 * 60 * 1000);
+                }
 
                 const nextProfile = getNextHealthyProfile(
                   DATA_DIR,

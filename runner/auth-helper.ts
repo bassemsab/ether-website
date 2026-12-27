@@ -5,6 +5,7 @@ import {
   writeFileSync,
   readdirSync,
   copyFileSync,
+  rmSync,
 } from "fs";
 import { join } from "path";
 import { randomBytes, createHash, randomUUID } from "crypto";
@@ -22,6 +23,12 @@ export interface StoredTokenFile {
   auth_method: string;
 }
 
+export interface ProfileHealthCheck {
+  status: "ok" | "ineligible" | "quota" | "error" | "unchecked";
+  error: string | null;
+  checkedAt: string | null;
+}
+
 export interface ProfileStatus {
   name: string;
   email: string | null;
@@ -29,9 +36,10 @@ export interface ProfileStatus {
   isExpired: boolean;
   expiryDate: string | null;
   lastUpdated: string | null;
-  quotaStatus: "ready" | "throttled";
+  quotaStatus: "ready" | "throttled" | "ineligible" | "error";
   throttledUntil: number | null;
   turnsCount: number;
+  health: ProfileHealthCheck;
 }
 
 interface PendingAuth {
@@ -43,6 +51,7 @@ interface PendingAuth {
 // In-memory runtime tracking
 const profileThrottleMap = new Map<string, number>();
 const profileTurnsMap = new Map<string, number>();
+const profileHealthMap = new Map<string, ProfileHealthCheck>();
 const pendingAuthMap = new Map<string, PendingAuth>();
 
 /**
@@ -121,14 +130,217 @@ export function markProfileThrottled(
 }
 
 /**
- * Checks if a profile is currently available (has token, not expired, not throttled).
+ * Checks if a profile is currently available (has token, not expired, not throttled, not ineligible).
  */
 export function isProfileAvailable(profile: ProfileStatus): boolean {
   if (!profile.hasToken || profile.isExpired) return false;
+  if (profile.quotaStatus === "ineligible" || profile.quotaStatus === "error") {
+    return false;
+  }
   const throttledUntil = profileThrottleMap.get(profile.name);
   if (throttledUntil && Date.now() < throttledUntil) {
     return false;
   }
+  return true;
+}
+
+/**
+ * Records a runtime health failure (e.g. eligibility error) for a profile so failover skips it.
+ */
+export function markProfileUnhealthy(
+  name: string,
+  status: "ineligible" | "error",
+  error: string,
+) {
+  profileHealthMap.set(name, {
+    status,
+    error,
+    checkedAt: new Date().toISOString(),
+  });
+}
+
+/**
+ * Runs a live check against Antigravity CLI (`agy`) for a stored profile to verify
+ * the Google account is authenticated, eligible, and has available quota.
+ */
+export async function checkProfileHealth(
+  dataDir: string,
+  name: string,
+): Promise<ProfileHealthCheck> {
+  const checkedAt = new Date().toISOString();
+  const profileDir = join(dataDir, "profiles", name);
+  const tokenPath = findTokenFile(profileDir);
+
+  if (!tokenPath) {
+    const res: ProfileHealthCheck = {
+      status: "error",
+      error: "Aucun jeton OAuth enregistré pour ce profil.",
+      checkedAt,
+    };
+    profileHealthMap.set(name, res);
+    return res;
+  }
+
+  const agyBin = Bun.which("agy") || "/usr/local/bin/agy";
+  if (!existsSync(agyBin)) {
+    const res: ProfileHealthCheck = {
+      status: "error",
+      error: "Binaire Antigravity CLI (agy) introuvable sur le runner.",
+      checkedAt,
+    };
+    profileHealthMap.set(name, res);
+    return res;
+  }
+
+  try {
+    const proc = Bun.spawn(
+      [
+        agyBin,
+        "-p",
+        "Reply with ONLY the word OK",
+        "--output-format",
+        "stream-json",
+        "--dangerously-skip-permissions",
+      ],
+      {
+        cwd: "/tmp",
+        env: {
+          ...process.env,
+          HOME: profileDir,
+          XDG_CONFIG_HOME: profileDir,
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    );
+
+    const timeoutHandle = setTimeout(() => {
+      try {
+        proc.kill(9);
+      } catch {}
+    }, 25000);
+
+    const [stdout, stderr] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+    ]);
+    clearTimeout(timeoutHandle);
+    await proc.exited;
+
+    const combined = `${stdout}\n${stderr}`;
+
+    // Parse final JSON result event if available
+    let resultStatus: string | null = null;
+    let resultError: string | null = null;
+    for (const line of stdout.split("\n")) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith("{")) continue;
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (parsed.event === "result" && parsed.result) {
+          resultStatus = parsed.result.status || null;
+          resultError = parsed.result.error || null;
+        }
+      } catch {}
+    }
+
+    if (resultStatus === "SUCCESS") {
+      profileThrottleMap.delete(name);
+      const ok: ProfileHealthCheck = { status: "ok", error: null, checkedAt };
+      profileHealthMap.set(name, ok);
+      return ok;
+    }
+
+    const errText = resultError || combined.trim();
+    if (/eligibility check failed|not eligible/i.test(errText)) {
+      const ineligible: ProfileHealthCheck = {
+        status: "ineligible",
+        error: "Compte non éligible à Antigravity / Google AI.",
+        checkedAt,
+      };
+      profileHealthMap.set(name, ineligible);
+      return ineligible;
+    }
+
+    if (/429|resource_exhausted|quota|rate limit/i.test(errText)) {
+      markProfileThrottled(name);
+      const quota: ProfileHealthCheck = {
+        status: "quota",
+        error: "Quota Google atteint (429 / cooldown actif).",
+        checkedAt,
+      };
+      profileHealthMap.set(name, quota);
+      return quota;
+    }
+
+    if (/unauthenticated|invalid_grant|unauthorized|token|login|sign in/i.test(errText)) {
+      const authErr: ProfileHealthCheck = {
+        status: "error",
+        error: "Session Google expirée ou révoquée — reconnexion requise.",
+        checkedAt,
+      };
+      profileHealthMap.set(name, authErr);
+      return authErr;
+    }
+
+    const firstLine =
+      errText
+        .split("\n")
+        .map((l) => l.trim())
+        .find((l) => l.length > 0 && !l.startsWith("{")) ||
+      "Échec de la vérification du compte.";
+    const generic: ProfileHealthCheck = {
+      status: "error",
+      error: firstLine.slice(0, 180),
+      checkedAt,
+    };
+    profileHealthMap.set(name, generic);
+    return generic;
+  } catch (err: any) {
+    const failed: ProfileHealthCheck = {
+      status: "error",
+      error: err?.message || "Erreur lors du test du profil.",
+      checkedAt,
+    };
+    profileHealthMap.set(name, failed);
+    return failed;
+  }
+}
+
+/**
+ * Verifies all stored profiles with tokens in parallel and returns updated statuses.
+ */
+export async function checkAllProfilesHealth(
+  dataDir: string,
+  targetProfile?: string,
+): Promise<ProfileStatus[]> {
+  const stored = listStoredProfiles(dataDir);
+  const toCheck = targetProfile
+    ? stored.filter((p) => p.name === targetProfile)
+    : stored.filter((p) => p.hasToken);
+
+  await Promise.all(toCheck.map((p) => checkProfileHealth(dataDir, p.name)));
+  return listStoredProfiles(dataDir);
+}
+
+/**
+ * Deletes a stored profile directory and clears all in-memory telemetry for it.
+ */
+export function deleteProfile(dataDir: string, name: string): boolean {
+  const safeName = (name || "").trim();
+  if (!safeName || !/^[a-zA-Z0-9_-]+$/.test(safeName)) {
+    throw new Error("Nom de profil invalide.");
+  }
+
+  const profileDir = join(dataDir, "profiles", safeName);
+  if (existsSync(profileDir)) {
+    rmSync(profileDir, { recursive: true, force: true });
+  }
+
+  profileThrottleMap.delete(safeName);
+  profileTurnsMap.delete(safeName);
+  profileHealthMap.delete(safeName);
+  pendingAuthMap.delete(safeName);
   return true;
 }
 
@@ -449,13 +661,23 @@ export function listStoredProfiles(dataDir: string): ProfileStatus[] {
       } catch (e) {}
     }
 
-    // Quota and cooldown status
+    // Quota, cooldown & live health status
     const throttledUntil = profileThrottleMap.get(name) || null;
     const isCurrentlyThrottled =
       throttledUntil !== null && Date.now() < throttledUntil;
-    const quotaStatus: "ready" | "throttled" = isCurrentlyThrottled
-      ? "throttled"
-      : "ready";
+    const health: ProfileHealthCheck = profileHealthMap.get(name) || {
+      status: "unchecked",
+      error: null,
+      checkedAt: null,
+    };
+    let quotaStatus: "ready" | "throttled" | "ineligible" | "error" = "ready";
+    if (health.status === "ineligible") {
+      quotaStatus = "ineligible";
+    } else if (health.status === "error") {
+      quotaStatus = "error";
+    } else if (isCurrentlyThrottled || health.status === "quota") {
+      quotaStatus = "throttled";
+    }
     const turnsCount = profileTurnsMap.get(name) || 0;
 
     result.push({
@@ -468,6 +690,7 @@ export function listStoredProfiles(dataDir: string): ProfileStatus[] {
       quotaStatus,
       throttledUntil: isCurrentlyThrottled ? throttledUntil : null,
       turnsCount,
+      health,
     });
   }
 
@@ -565,8 +788,9 @@ export function saveProfile(
   writeFileSync(join(geminiDir, "installation_id"), installId);
   writeFileSync(join(cliDir, "installation_id"), installId);
 
-  // Clear throttle upon fresh auth
+  // Clear throttle and stale health check upon fresh auth
   profileThrottleMap.delete(name);
+  profileHealthMap.delete(name);
 
   return profileDir;
 }

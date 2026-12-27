@@ -13,25 +13,100 @@
   let authUrl = $state<string | null>(null);
   let authCode = $state("");
   let loading = $state(false);
+  let verifying = $state(false);
+  let verifyingProfile = $state<string | null>(null);
+  let confirmDeleteProfile = $state<string | null>(null);
+  let deletingProfile = $state<string | null>(null);
   let error = $state<string | null>(null);
   let successMsg = $state<string | null>(null);
   let newProfileName = $state("");
   let showAddModal = $state(false);
 
-  const displayProfileNames = $derived(
-    Array.from(new Set(["primary", "secondary", ...profiles.map((p: any) => p.name)]))
-  );
+  const displayProfileNames = $derived(profiles.map((p: any) => p.name));
 
-  async function handleRefresh() {
-    loading = true;
+  async function handleRefresh(verifyLive: boolean = true, targetProfile?: string) {
+    error = null;
+    if (verifyLive) {
+      verifying = true;
+      verifyingProfile = targetProfile || null;
+    } else {
+      loading = true;
+    }
     try {
-      const res = await fetch("/api/admin/profiles");
+      const res = verifyLive
+        ? await fetch("/api/admin/profiles", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              action: "verify_profiles",
+              ...(targetProfile ? { profile: targetProfile } : {}),
+            }),
+          })
+        : await fetch("/api/admin/profiles");
       const resData = await res.json();
       if (resData.success) {
         profiles = resData.profiles;
+        if (verifyLive) {
+          successMsg = targetProfile
+            ? `Vérification terminée pour le profil [${targetProfile}].`
+            : `Vérification en direct terminée (${resData.profiles.length} profil${resData.profiles.length > 1 ? "s" : ""}).`;
+        }
+      } else {
+        error = resData.error || "Impossible d'actualiser les profils.";
       }
-    } catch (e) {}
-    loading = false;
+    } catch (err: any) {
+      error = err?.message || "Erreur réseau lors de la vérification.";
+    } finally {
+      loading = false;
+      verifying = false;
+      verifyingProfile = null;
+    }
+  }
+
+  async function handleDeleteProfile(profileName: string) {
+    deletingProfile = profileName;
+    error = null;
+    successMsg = null;
+
+    try {
+      const res = await fetch("/api/admin/profiles", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "delete_profile",
+          profile: profileName,
+        }),
+      });
+      const resData = await res.json();
+      if (resData.success) {
+        profiles = resData.profiles;
+        confirmDeleteProfile = null;
+        if (activeAuthProfile === profileName) {
+          activeAuthProfile = null;
+          authUrl = null;
+          authCode = "";
+        }
+        successMsg = `Profil [${profileName}] supprimé définitivement.`;
+      } else {
+        error = resData.error || "Impossible de supprimer le profil.";
+      }
+    } catch (err: any) {
+      error = err?.message || "Erreur lors de la suppression.";
+    } finally {
+      deletingProfile = null;
+    }
+  }
+
+  function formatCheckedAt(iso?: string | null): string {
+    if (!iso) return "";
+    try {
+      return new Date(iso).toLocaleTimeString("fr-FR", {
+        hour: "2-digit",
+        minute: "2-digit",
+      });
+    } catch {
+      return "";
+    }
   }
 
   async function handleCreateProfile() {
@@ -53,7 +128,7 @@
         newProfileName = "";
         activeAuthProfile = name;
         authUrl = resData.authUrl;
-        await handleRefresh();
+        await handleRefresh(false);
       } else {
         error = resData.error || "Impossible de créer le profil.";
       }
@@ -109,10 +184,11 @@
       const resData = await res.json();
       if (resData.success) {
         successMsg = `Profil [${activeAuthProfile}] connecté avec succès (${resData.email}) !`;
-        await handleRefresh();
+        const verifiedName = activeAuthProfile;
         activeAuthProfile = null;
         authUrl = null;
         authCode = "";
+        await handleRefresh(true, verifiedName);
       } else {
         error = resData.error || "Code d'autorisation invalide.";
       }
@@ -197,17 +273,20 @@
 
       <div class="flex items-center gap-2 w-full sm:w-auto justify-end">
         <button
-          onclick={handleRefresh}
-          disabled={loading}
+          onclick={() => handleRefresh(true)}
+          disabled={loading || verifying}
           class="px-3.5 py-1.5 rounded-full border border-black/10 bg-surface hover:bg-surface/80 text-xs font-mono text-foreground transition-all cursor-pointer disabled:opacity-50"
+          title="Teste en direct l'éligibilité et le quota de chaque compte via agy"
         >
-          {loading ? "Actualisation..." : "Rafraîchir ↻"}
+          {verifying && !verifyingProfile ? "Vérification..." : "Rafraîchir ↻"}
         </button>
 
         <button
           onclick={() => {
             showAddModal = true;
-            newProfileName = `profile-${displayProfileNames.length + 1}`;
+            newProfileName = !profiles.some((p: any) => p.name === "primary")
+              ? "primary"
+              : `profile-${displayProfileNames.length + 1}`;
           }}
           class="px-4 py-1.5 rounded-full bg-brand text-white text-xs font-mono font-medium shadow-retro-sm hover:bg-brand/90 transition-all cursor-pointer flex items-center gap-1.5"
         >
@@ -257,81 +336,194 @@
     {/if}
 
     <!-- Profiles Cards Grid -->
-    <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
-      {#each displayProfileNames as profileName}
-        {@const profile = profiles.find((p: any) => p.name === profileName)}
-        <div class="retro-card p-6 bg-card rounded-2xl flex flex-col justify-between space-y-6">
-          <div class="space-y-4">
-            <div class="flex items-center justify-between">
-              <span class="font-display text-lg capitalize font-medium text-foreground">
-                Profil {profileName}
-              </span>
-              {#if profile?.quotaStatus === 'throttled'}
-                <span class="px-2.5 py-0.5 rounded-full border border-amber-500/20 bg-amber-500/10 text-amber-700 text-[11px] font-mono flex items-center gap-1.5" title="Google quota atteint · Cooldown actif">
-                  <span class="w-1.5 h-1.5 rounded-full bg-amber-500 animate-pulse"></span>
-                  Quota Cooldown
+    {#if displayProfileNames.length === 0}
+      <div class="retro-card p-10 bg-card rounded-2xl text-center space-y-3">
+        <p class="font-display text-lg text-foreground">Aucun profil Google configuré</p>
+        <p class="text-xs text-muted-foreground font-mono">
+          Cliquez sur « + Ajouter un compte Google » pour connecter un compte éligible à Antigravity.
+        </p>
+      </div>
+    {:else}
+      <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
+        {#each displayProfileNames as profileName (profileName)}
+          {@const profile = profiles.find((p: any) => p.name === profileName)}
+          {@const health = profile?.health}
+          {@const isInvalid =
+            profile?.quotaStatus === "ineligible" ||
+            profile?.quotaStatus === "error" ||
+            profile?.isExpired}
+          {@const isCheckingThis =
+            verifying && (!verifyingProfile || verifyingProfile === profileName)}
+          <div class="retro-card p-6 bg-card rounded-2xl flex flex-col justify-between space-y-6">
+            <div class="space-y-4">
+              <div class="flex items-center justify-between gap-2">
+                <span class="font-display text-lg capitalize font-medium text-foreground">
+                  Profil {profileName}
                 </span>
-              {:else if profile?.hasToken && !profile.isExpired}
-                <span class="px-2.5 py-0.5 rounded-full border border-emerald-500/20 bg-emerald-500/10 text-emerald-700 text-[11px] font-mono flex items-center gap-1.5">
-                  <span class="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
-                  Actif & Prêt
-                </span>
-              {:else if profile?.isExpired}
-                <span class="px-2.5 py-0.5 rounded-full border border-rose-500/20 bg-rose-500/10 text-rose-700 text-[11px] font-mono flex items-center gap-1.5">
-                  <span class="w-1.5 h-1.5 rounded-full bg-rose-500"></span>
-                  Expiré
-                </span>
-              {:else}
-                <span class="px-2.5 py-0.5 rounded-full border border-black/10 bg-surface text-muted-foreground text-[11px] font-mono">
-                  Non configuré
-                </span>
+                {#if isCheckingThis}
+                  <span class="px-2.5 py-0.5 rounded-full border border-brand/20 bg-brand/10 text-brand text-[11px] font-mono flex items-center gap-1.5">
+                    <span class="w-1.5 h-1.5 rounded-full bg-brand animate-ping"></span>
+                    Vérification...
+                  </span>
+                {:else if profile?.quotaStatus === "ineligible"}
+                  <span
+                    class="px-2.5 py-0.5 rounded-full border border-rose-500/30 bg-rose-500/10 text-rose-700 text-[11px] font-mono flex items-center gap-1.5"
+                    title={health?.error || "Compte non éligible"}
+                  >
+                    <span class="w-1.5 h-1.5 rounded-full bg-rose-500"></span>
+                    Non éligible
+                  </span>
+                {:else if profile?.quotaStatus === "error"}
+                  <span
+                    class="px-2.5 py-0.5 rounded-full border border-rose-500/30 bg-rose-500/10 text-rose-700 text-[11px] font-mono flex items-center gap-1.5"
+                    title={health?.error || "Erreur de vérification"}
+                  >
+                    <span class="w-1.5 h-1.5 rounded-full bg-rose-500"></span>
+                    Erreur
+                  </span>
+                {:else if profile?.quotaStatus === "throttled"}
+                  <span
+                    class="px-2.5 py-0.5 rounded-full border border-amber-500/20 bg-amber-500/10 text-amber-700 text-[11px] font-mono flex items-center gap-1.5"
+                    title="Google quota atteint · Cooldown actif"
+                  >
+                    <span class="w-1.5 h-1.5 rounded-full bg-amber-500 animate-pulse"></span>
+                    Quota Cooldown
+                  </span>
+                {:else if profile?.hasToken && !profile.isExpired && health?.status === "ok"}
+                  <span class="px-2.5 py-0.5 rounded-full border border-emerald-500/20 bg-emerald-500/10 text-emerald-700 text-[11px] font-mono flex items-center gap-1.5">
+                    <span class="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
+                    Vérifié & Prêt
+                  </span>
+                {:else if profile?.hasToken && !profile.isExpired}
+                  <span
+                    class="px-2.5 py-0.5 rounded-full border border-emerald-500/20 bg-emerald-500/10 text-emerald-700 text-[11px] font-mono flex items-center gap-1.5"
+                    title="Cliquez sur Rafraîchir ou Tester pour vérifier l'éligibilité en direct"
+                  >
+                    <span class="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
+                    Actif (non vérifié)
+                  </span>
+                {:else if profile?.isExpired}
+                  <span class="px-2.5 py-0.5 rounded-full border border-rose-500/20 bg-rose-500/10 text-rose-700 text-[11px] font-mono flex items-center gap-1.5">
+                    <span class="w-1.5 h-1.5 rounded-full bg-rose-500"></span>
+                    Expiré
+                  </span>
+                {:else}
+                  <span class="px-2.5 py-0.5 rounded-full border border-black/10 bg-surface text-muted-foreground text-[11px] font-mono">
+                    Non configuré
+                  </span>
+                {/if}
+              </div>
+
+              <div class="space-y-1 text-xs">
+                <div class="text-muted-foreground font-mono">Compte Google :</div>
+                <div class="font-medium text-foreground font-mono truncate">
+                  {profile?.email || "Aucun compte associé"}
+                </div>
+              </div>
+
+              {#if health?.error}
+                <div class="p-3 rounded-xl bg-rose-500/10 border border-rose-500/20 text-rose-800 text-[11px] font-mono leading-relaxed">
+                  ⚠️ {health.error}
+                  {#if health.checkedAt}
+                    <span class="block text-[10px] text-rose-700/70 mt-1">
+                      Vérifié à {formatCheckedAt(health.checkedAt)}
+                    </span>
+                  {/if}
+                </div>
+              {:else if health?.status === "ok" && health?.checkedAt}
+                <div class="text-[10px] font-mono text-emerald-700/80">
+                  ✓ Compte testé avec succès à {formatCheckedAt(health.checkedAt)}
+                </div>
               {/if}
+
+              <!-- Quota Telemetry -->
+              <div class="grid grid-cols-2 gap-2 p-3 rounded-xl bg-surface/50 border border-black/5 text-xs font-mono">
+                <div>
+                  <span class="text-muted-foreground block text-[10px]">Prompts traités :</span>
+                  <span class="font-semibold text-foreground">{profile?.turnsCount || 0} turns</span>
+                </div>
+                <div>
+                  <span class="text-muted-foreground block text-[10px]">Failover auto :</span>
+                  {#if isInvalid}
+                    <span class="text-rose-700 font-semibold">Ignoré (invalide)</span>
+                  {:else if !profile?.hasToken}
+                    <span class="text-muted-foreground font-semibold">Inactif</span>
+                  {:else if profile?.quotaStatus === "throttled"}
+                    <span class="text-amber-700 font-semibold">En pause (429)</span>
+                  {:else}
+                    <span class="text-emerald-700 font-semibold">Activé</span>
+                  {/if}
+                </div>
+              </div>
+
+              <p class="text-xs text-muted-foreground leading-relaxed">
+                {profileName === "primary"
+                  ? "Profil principal utilisé par défaut pour les générations de code et les projets Studio."
+                  : profileName === "secondary"
+                  ? "Profil de secours pour basculer automatiquement en cas de limitation de quota Google."
+                  : `Profil supplémentaire pour étendre le quota global du pool de génération.`}
+              </p>
             </div>
 
-            <div class="space-y-1 text-xs">
-              <div class="text-muted-foreground font-mono">Compte Google :</div>
-              <div class="font-medium text-foreground font-mono truncate">
-                {profile?.email || "Aucun compte associé"}
+            <div class="pt-4 border-t border-black/10 space-y-3">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="flex items-center gap-2">
+                  <button
+                    onclick={() => handleStartAuth(profileName)}
+                    disabled={loading || verifying || deletingProfile === profileName}
+                    class="px-3.5 py-2 rounded-full border border-black/10 bg-surface hover:bg-surface/80 text-xs font-mono font-medium transition-all cursor-pointer disabled:opacity-50"
+                  >
+                    {profile?.hasToken ? "Reconnecter" : "Connecter Google"}
+                  </button>
+
+                  {#if profile?.hasToken}
+                    <button
+                      onclick={() => handleRefresh(true, profileName)}
+                      disabled={loading || verifying || deletingProfile === profileName}
+                      class="px-3 py-2 rounded-full border border-black/10 bg-surface hover:bg-surface/80 text-xs font-mono text-muted-foreground hover:text-foreground transition-all cursor-pointer disabled:opacity-50"
+                      title="Tester ce compte en direct"
+                    >
+                      {isCheckingThis ? "..." : "Tester"}
+                    </button>
+                  {/if}
+                </div>
+
+                {#if confirmDeleteProfile === profileName}
+                  <div class="flex items-center gap-1.5">
+                    <button
+                      onclick={() => handleDeleteProfile(profileName)}
+                      disabled={deletingProfile === profileName}
+                      class="px-3 py-1.5 rounded-full bg-rose-600 hover:bg-rose-700 text-white text-xs font-mono font-medium transition-all cursor-pointer disabled:opacity-50"
+                    >
+                      {deletingProfile === profileName ? "Suppression..." : "Confirmer"}
+                    </button>
+                    <button
+                      onclick={() => (confirmDeleteProfile = null)}
+                      disabled={deletingProfile === profileName}
+                      class="px-2.5 py-1.5 rounded-full border border-black/10 bg-surface text-xs font-mono text-muted-foreground hover:text-foreground cursor-pointer"
+                    >
+                      Annuler
+                    </button>
+                  </div>
+                {:else}
+                  <button
+                    onclick={() => (confirmDeleteProfile = profileName)}
+                    disabled={loading || verifying || deletingProfile !== null}
+                    class="px-3 py-2 rounded-full border border-rose-500/20 bg-rose-500/5 hover:bg-rose-500/15 text-rose-700 text-xs font-mono font-medium transition-all cursor-pointer disabled:opacity-50"
+                  >
+                    Supprimer
+                  </button>
+                {/if}
+              </div>
+
+              <div class="text-[10px] font-mono text-muted-foreground text-right">
+                /data/profiles/{profileName}
               </div>
             </div>
-
-            <!-- Quota Telemetry -->
-            <div class="grid grid-cols-2 gap-2 p-3 rounded-xl bg-surface/50 border border-black/5 text-xs font-mono">
-              <div>
-                <span class="text-muted-foreground block text-[10px]">Prompts traités :</span>
-                <span class="font-semibold text-foreground">{profile?.turnsCount || 0} turns</span>
-              </div>
-              <div>
-                <span class="text-muted-foreground block text-[10px]">Failover auto :</span>
-                <span class="text-emerald-700 font-semibold">Activé</span>
-              </div>
-            </div>
-
-            <p class="text-xs text-muted-foreground leading-relaxed">
-              {profileName === "primary"
-                ? "Profil principal utilisé par défaut pour les générations de code et les projets Studio."
-                : profileName === "secondary"
-                ? "Profil de secours pour basculer automatiquement en cas de limitation de quota Google."
-                : `Profil supplémentaire pour étendre le quota global du pool de génération.`}
-            </p>
           </div>
-
-          <div class="pt-4 border-t border-black/10 flex items-center justify-between">
-            <button
-              onclick={() => handleStartAuth(profileName)}
-              disabled={loading}
-              class="px-4 py-2 rounded-full border border-black/10 bg-surface hover:bg-surface/80 text-xs font-mono font-medium transition-all cursor-pointer disabled:opacity-50"
-            >
-              {profile?.hasToken ? "Reconnecter le compte" : "Connecter Google"}
-            </button>
-
-            <span class="text-[10px] font-mono text-muted-foreground">
-              /data/profiles/{profileName}
-            </span>
-          </div>
-        </div>
-      {/each}
-    </div>
+        {/each}
+      </div>
+    {/if}
 
     <!-- Active OAuth Modal / Section -->
     {#if activeAuthProfile}
